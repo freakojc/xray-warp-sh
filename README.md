@@ -31,7 +31,10 @@ curl -fsSL https://raw.githubusercontent.com/freakojc/xray-warp-sh/main/install.
 #    （也可以 git clone 后执行 sudo bash install.sh）
 
 # 2) 一键：装 WARP + Xray 分流 + WS 心跳 + 233boy 菜单接入 + 校验重启 + 开启自动守护
+#    过程中会询问“解锁 AI 还是流媒体，还是都要”（直接回车默认 AI 全家桶）
 sudo xray-warp install
+
+# 也可以直接指定: sudo xray-warp install --profile ai / streaming / all / gemini
 
 # 3) 端到端自检
 sudo xray-warp verify
@@ -70,6 +73,7 @@ sudo xray-warp help          # 总览帮助；sudo xray-warp help repair 看单�
 | `xray-warp unpatch [--no-restart]` | 撤销 Xray 分流补丁（还原到补丁前） |
 | `xray-warp ws-heartbeat [秒]` | 给 WS 入站加心跳 `heartbeatPeriod`（默认 30）并补嗅探 `quic` |
 | `xray-warp strategy <ipv4\|ipv6\|auto>` | 修改 WARP 的 `[Resolve] ResolveStrategy` 并重启（默认 `ipv4`） |
+| `xray-warp profile show` / `profile set <档位>` / `profile choose` | 选择哪些服务走 WARP：`gemini`（默认）/ `ai` / `streaming` / `all`；`choose` 是交互选择（AI / 流媒体 / 两者都要） |
 | `xray-warp integrate` / `unintegrate` | 接入 / 撤销 233boy 主菜单第 11 项与 `xray warp` 分发 |
 | `xray-warp status` | 查看 WARP、Xray 补丁、WS 心跳、菜单接入、守护状态 |
 | `xray-warp verify` | 端到端自检 |
@@ -93,6 +97,33 @@ vendor/
   随后自动 `repair`；WARP 的安装与修复逻辑本来就在 `xray-warp.sh` 内（不需网络取脚本，只有下载 wireproxy/wgcf 二进制需要网）。
 - **应急直通**：`xray-warp warp-upstream status|enable|uninstall` 直接执行内置的 CatEacc 原版脚本；其 `enable` 会把 `wireproxy.conf` 重写回双栈且没有 `[Resolve]`，执行后请 `sudo xray-warp repair`。
 - **独立运行**：装好本工具后，233boy 管理脚本的日常操作（`xray info/url/add/change/restart...`）全部本地完成；`xray-warp` 的 `repair/guard/patch/ws-heartbeat/status/verify` 也不访问任何上游仓库（除下载二进制/核心外）。
+
+## 分流档位：AI 和流媒体分开选
+
+WARP 只有一个出口，所以“解锁”在 Xray 里就是“哪些域名走 warp-out”。本项目按服务分组，提供四个档位（写进 `/etc/xray-warp-sh/profile`，升级/重写配置后 `repair` 会按同一档位补回）：
+
+| 档位 | 走 WARP 的服务 | 说明 |
+|---|---|---|
+| `gemini`（默认） | Google 全生态 + Gemini / AI Studio / Gemini API / NotebookLM 等 | 最小改动；不把流媒体也绕到 WARP |
+| `ai` | `gemini` 的全部 + OpenAI/ChatGPT + Anthropic/Claude | 经 WARP 出口共享同一出口 IP，避免多出口被判异常 |
+| `streaming` | Netflix + Disney+ + Spotify（geosite:netflix / disney / spotify + 显式域名） | WARP 是共享出口，流媒体是否真解锁取决于出口 IP 信誉，**需自测**；不保证 |
+| `all` | AI + 流媒体 两者都要 | |
+
+使用：
+
+```bash
+sudo xray-warp profile show            # 看当前档位与说明
+sudo xray-warp profile choose          # 交互选择：1 仅 Gemini / 2 AI / 3 流媒体 / 4 都要
+sudo xray-warp profile set all         # 直接指定档位（会重算规则并校验重启）
+sudo xray-warp profile set ai          # 只走 AI（含 Gemini/Google + OpenAI + Claude）
+```
+
+说明：
+
+- 规则仍按 geosite 可用性自动降级（`google-gemini` → `google` → 纯显式域名），不会因为旧 geosite.dat 写坏配置。
+- `gemini` / `ai` / `all` 档位都会把整个 Google 生态一起送进 WARP：Gemini 登录需要 `accounts.google.com`、`gstatic`、`apis` 与 Gemini 使用同一出口，否则 Google 会判“双出口异常流量”。`streaming` 档位只送流媒体，不含 Google/Gemini；如果 AI 和流媒体都要，请选 `all`。
+- 被 WARP 的服务不要在同一 Google 会话里与直连混用；切换节点时重新开无痕窗口。
+- 想临时只对某个节点生效，可在该次用 `WARP_UNLOCK_PROFILE=streaming xray-warp repair`（不写配置文件）。
 
 ## 它对你的 Xray 配置做了什么
 

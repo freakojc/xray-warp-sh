@@ -29,7 +29,7 @@
 # =============================================================================
 set -uo pipefail
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.3.0"
 
 # ---------- 可覆盖的默认值 ----------
 WARP_DIR="${WARP_DIR:-/etc/cateacc-warp}"                 # 与上游 warp-unlock.sh 一致，便于接管旧安装
@@ -39,6 +39,8 @@ WARP_SERVICE="${WARP_SERVICE:-cateacc-warp}"
 WARP_SERVICE_FILE="${WARP_SERVICE_FILE:-/etc/systemd/system/${WARP_SERVICE}.service}"
 SOCKS_PORT="${WARP_PORT:-40000}"
 WARP_TAG="${WARP_TAG:-warp-out}"
+WARP_PROFILE_FILE="${WARP_PROFILE_FILE:-/etc/xray-warp-sh/profile}"
+WARP_UNLOCK_PROFILE="${WARP_UNLOCK_PROFILE:-}"
 WARP_RESOLVE_STRATEGY="${WARP_RESOLVE_STRATEGY:-ipv4}"    # ipv4 | ipv6 | auto
 WARP_FORCE_V4ONLY="${WARP_FORCE_V4ONLY:-0}"               # 1 = 连隧道地址也去掉 IPv6
 WARP_WS_HEARTBEAT="${WARP_WS_HEARTBEAT:-30}"              # WS 入站 heartbeatPeriod（秒）
@@ -52,6 +54,7 @@ XRAY_WARP_BIN="${XRAY_WARP_BIN:-/usr/local/bin/xray-warp}"
 XRAY_WARP_VENDOR_DIR="${XRAY_WARP_VENDOR_DIR:-/usr/local/share/xray-warp-sh/vendor/233boy-xray}"
 XRAY_WARP_CATEACC_DIR="${XRAY_WARP_CATEACC_DIR:-/usr/local/share/xray-warp-sh/vendor/cateacc-warp-unlock}"
 XRAY_WARP_REPO_DIR="${XRAY_WARP_REPO_DIR:-}"
+WARP_PROFILE_REQ="${WARP_UNLOCK_PROFILE:-}"
 CATEACC_DIR=""
 VENDOR_DIR=""
 SELF_SRC="${BASH_SOURCE[0]:-$0}"
@@ -376,7 +379,15 @@ cmd_warp_uninstall() {
 #   /etc/xray/bin/xray           -> Xray core（/usr/local/bin/xray 是 233boy 管理脚本，不能用它做 -test）
 # =============================================================================
 
-XRAY_EXPLICIT_DOMAINS=(
+# ---------------------------------------------------------------------------
+# 分流域名清单（按类别分组；profile 决定哪些类别经 WARP 出站）
+#   gemini    : Google 全生态 + Gemini / AI Studio / Gemini API（默认，最稳）
+#   ai        : gemini + OpenAI/ChatGPT + Anthropic/Claude
+#   streaming : Netflix + Disney+ + Spotify（WARP 是共享出口，流媒体不保证可用，需自测）
+#   all       : 以上全部
+# 档位来源: WARP_UNLOCK_PROFILE 环境变量 > ${WARP_PROFILE_FILE} > 默认 gemini
+# ---------------------------------------------------------------------------
+EXPLICIT_GOOGLE=(
     "domain:gemini.google.com"
     "domain:gemini.google"
     "domain:generativelanguage.googleapis.com"
@@ -412,15 +423,183 @@ XRAY_EXPLICIT_DOMAINS=(
     "domain:googleapis.com"
     "domain:googleusercontent.com"
 )
+EXPLICIT_OPENAI=(
+    "domain:openai.com"
+    "domain:chatgpt.com"
+    "domain:oaistatic.com"
+    "domain:oaiusercontent.com"
+    "domain:openai.org"
+)
+EXPLICIT_ANTHROPIC=(
+    "domain:anthropic.com"
+    "domain:claude.ai"
+    "domain:claude.com"
+    "domain:clau.de"
+)
+EXPLICIT_NETFLIX=(
+    "domain:netflix.com"
+    "domain:netflix.net"
+    "domain:nflxvideo.net"
+    "domain:nflximg.net"
+    "domain:nflximg.com"
+    "domain:nflxext.com"
+    "domain:nflxso.net"
+)
+EXPLICIT_DISNEY=(
+    "domain:disneyplus.com"
+    "domain:disney-plus.net"
+    "domain:disneystreaming.com"
+    "domain:dssott.com"
+    "domain:bamgrid.com"
+    "domain:disney.com"
+)
+EXPLICIT_SPOTIFY=(
+    "domain:spotify.com"
+    "domain:scdn.co"
+    "domain:spotifycdn.com"
+    "domain:spotifycdn.net"
+    "domain:pscdn.co"
+    "domain:spoti.fi"
+)
 
-# level: 0=geosite:google-gemini + geosite:google + 显式; 1=去掉 google-gemini; 2=去掉全部 geosite（仅显式域名）
+# 当前档位：环境变量 > 配置文件 > gemini
+xray_profile_value() {
+    local p="${WARP_UNLOCK_PROFILE:-}"
+    if [ -z "$p" ] && [ -f "$WARP_PROFILE_FILE" ]; then
+        p=$(head -n 1 "$WARP_PROFILE_FILE" 2>/dev/null | tr -d '[:space:]')
+    fi
+    [ -n "$p" ] || p="gemini"
+    printf '%s' "$p"
+}
+
+# 档位 -> 类别列表（空格分隔）
+xray_profile_cats() {
+    case "$1" in
+        gemini) echo "google" ;;
+        ai) echo "google openai anthropic" ;;
+        streaming) echo "netflix disney spotify" ;;
+        all) echo "google openai anthropic netflix disney spotify" ;;
+        *) return 1 ;;
+    esac
+}
+
+xray_profile_desc() {
+    case "$1" in
+        gemini) echo "Google 全生态 + Gemini/AI Studio/API（默认）" ;;
+        ai) echo "Gemini/Google + OpenAI/ChatGPT + Anthropic/Claude" ;;
+        streaming) echo "Netflix + Disney+ + Spotify（WARP 共享出口，流媒体不保证可用）" ;;
+        all) echo "以上全部（Google/Gemini + OpenAI + Anthropic + Netflix + Disney+ + Spotify）" ;;
+        *) echo "未知档位" ;;
+    esac
+}
+
+# 生成域名列表 JSON。level: 0=全部 geosite 分类；1=去掉 geosite:google-gemini；2=不用任何 geosite（仅显式域名）
 xray_domains_json() {
-    local level="${1:-0}"
+    local level="${1:-0}" profile="${2:-$(xray_profile_value)}" cats cat
     local -a all=()
-    if [ "$level" -eq 0 ]; then all+=("geosite:google-gemini"); fi
-    if [ "$level" -le 1 ]; then all+=("geosite:google"); fi
-    all+=("${XRAY_EXPLICIT_DOMAINS[@]}")
+    cats=$(xray_profile_cats "$profile") || { profile="gemini"; cats="google"; }
+    for cat in $cats; do
+        case "$cat" in
+            google)
+                if [ "$level" -eq 0 ]; then all+=("geosite:google-gemini"); fi
+                if [ "$level" -le 1 ]; then all+=("geosite:google"); fi
+                all+=("${EXPLICIT_GOOGLE[@]}")
+                ;;
+            openai)
+                if [ "$level" -le 1 ]; then all+=("geosite:openai"); fi
+                all+=("${EXPLICIT_OPENAI[@]}")
+                ;;
+            anthropic)
+                if [ "$level" -le 1 ]; then all+=("geosite:anthropic"); fi
+                all+=("${EXPLICIT_ANTHROPIC[@]}")
+                ;;
+            netflix)
+                if [ "$level" -le 1 ]; then all+=("geosite:netflix"); fi
+                all+=("${EXPLICIT_NETFLIX[@]}")
+                ;;
+            disney)
+                if [ "$level" -le 1 ]; then all+=("geosite:disney"); fi
+                all+=("${EXPLICIT_DISNEY[@]}")
+                ;;
+            spotify)
+                if [ "$level" -le 1 ]; then all+=("geosite:spotify"); fi
+                all+=("${EXPLICIT_SPOTIFY[@]}")
+                ;;
+        esac
+    done
     jq -cn --args '$ARGS.positional' "${all[@]}"
+}
+
+# 仅写入档位文件（不触发补丁），失败即退出
+profile_write() {
+    local name="$1"
+    case "$name" in gemini | ai | streaming | all) ;; *) die "未知档位: $name（可选 gemini | ai | streaming | all）" ;; esac
+    need_root
+    mkdir -p "$(dirname "$WARP_PROFILE_FILE")" 2>/dev/null || die "无法创建 $(dirname "$WARP_PROFILE_FILE")"
+    printf '%s\n' "$name" > "$WARP_PROFILE_FILE" || die "写入 ${WARP_PROFILE_FILE} 失败"
+}
+
+# 交互式选择要经 WARP 解锁的服务
+profile_choose() { # $1 = skip_patch(非空表示只写档位、由 repair 负责应用)
+    local defer="${1:-}" c name=""
+    if [ ! -t 0 ] && [ "${WARP_PROFILE_ALLOW_NONINTERACTIVE:-0}" != "1" ]; then
+        warn "非交互环境，请用: sudo xray-warp profile set <gemini|ai|streaming|all>"
+        return 1
+    fi
+    echo
+    printf ' %s选择要经 Cloudflare WARP 解锁分流的服务%s\n' "$C_C" "$C_R"
+    echo "  1) 仅 Gemini / Google（默认，最小改动）"
+    echo "  2) AI 全家桶：Gemini + ChatGPT/OpenAI + Claude/Anthropic"
+    echo "  3) 流媒体：Netflix + Disney+ + Spotify"
+    echo "  4) 两者都要：AI 全家桶 + 流媒体"
+    echo "  0) 取消（保持当前档位）"
+    read -rp " 请选择 [回车默认 2 = AI 全家桶]: " c || c=""
+    case "${c:-2}" in
+        1) name="gemini" ;;
+        2) name="ai" ;;
+        3) name="streaming" ;;
+        4) name="all" ;;
+        0 | "") log "已取消，档位保持 $(xray_profile_value)"; return 0 ;;
+        gemini | ai | streaming | all) name="$c" ;;
+        *) warn "无效选项: $c"; return 1 ;;
+    esac
+    profile_write "$name"
+    ok "分流档位: ${name} —— $(xray_profile_desc "$name")"
+    if [ -n "$defer" ]; then return 0; fi
+    if [ -f "$XRAY_CONF" ]; then cmd_xray_patch; else warn "未找到 $XRAY_CONF，装好后执行 sudo xray-warp patch"; fi
+}
+
+cmd_profile() {
+    local act="${1:-show}" arg="${2:-}" apply=1
+    if [ "$arg" = "--no-apply" ]; then apply=0; arg=""; fi
+    case "$act" in
+        show | status)
+            log "当前分流档位: $(xray_profile_value) —— $(xray_profile_desc "$(xray_profile_value)")"
+            log "配置文件: ${WARP_PROFILE_FILE}（环境变量 WARP_UNLOCK_PROFILE 可临时覆盖）"
+            log "可选档位:"
+            log "  gemini    $(xray_profile_desc gemini)"
+            log "  ai        $(xray_profile_desc ai)"
+            log "  streaming $(xray_profile_desc streaming)"
+            log "  all       $(xray_profile_desc all)"
+            log "交互选择: sudo xray-warp profile choose   直接指定: sudo xray-warp profile set <档位>"
+            ;;
+        choose | ask)
+            if [ "$arg" = "gemini" ] || [ "$arg" = "ai" ] || [ "$arg" = "streaming" ] || [ "$arg" = "all" ]; then
+                profile_write "$arg"
+                ok "分流档位: ${arg} —— $(xray_profile_desc "$arg")"
+                if [ "$apply" = 1 ] && [ -f "$XRAY_CONF" ]; then cmd_xray_patch; fi
+            else
+                profile_choose "$( [ "$apply" = 0 ] && echo defer )"
+            fi
+            ;;
+        set)
+            case "$arg" in gemini | ai | streaming | all) ;; *) die "用法: xray-warp profile set <gemini|ai|streaming|all>" ;; esac
+            profile_write "$arg"
+            ok "已保存分流档位: ${arg}（$(xray_profile_desc "$arg")）"
+            if [ "$apply" = 1 ] && [ -f "$XRAY_CONF" ]; then cmd_xray_patch; fi
+            ;;
+        *) die "用法: xray-warp profile [show | choose | set <gemini|ai|streaming|all>]" ;;
+    esac
 }
 
 detect_xray_bin() {
@@ -505,7 +684,7 @@ xray_build_patched() {
     PATCH_LEVEL=""
     XRAY_TEST_ERR=""
     for level in 0 1 2; do
-        domains=$(xray_domains_json "$level") || return 1
+        domains=$(xray_domains_json "$level" "$(xray_profile_value)") || return 1
         if ! xray_patch_jq "$domains" > "$outfile" 2>/dev/null; then
             XRAY_TEST_ERR="jq 处理配置失败（请检查 $XRAY_CONF 是否为合法 JSON）"
             return 1
@@ -557,9 +736,9 @@ cmd_xray_patch() {
     cp -a "$XRAY_CONF" "$bak" || { rm -rf "$tmpdir"; die "备份失败"; }
     cat "$tmp" > "$XRAY_CONF"; rm -rf "$tmpdir"      # 保留原文件权限与 inode
     if [ "$level" -ge 2 ]; then
-        warn "已降级为仅显式域名（未使用 geosite:google-gemini / geosite:google）。可执行 xray update dat 更新 geosite 后重跑本命令"
+        warn "当前 geosite.dat 缺少所需分类，已降级为仅显式域名。可执行 xray update dat 更新 geosite 后重跑本命令"
     elif [ "$level" -eq 1 ]; then
-        warn "geosite:google-gemini 不可用，已降级为 geosite:google + 显式域名"
+        warn "geosite:google-gemini 不可用，已降级为其余 geosite 分类 + 显式域名"
     fi
     ok "已写入 $XRAY_CONF（备份: $bak；规则级别: ${level}）"
     xray_summary
@@ -1505,6 +1684,7 @@ cmd_status() {
         fi
         jq -r '[.routing.rules[]? | select(.outboundTag == "'"$WARP_TAG"'") | .domain[]? | select(startswith("geosite:"))] | unique | join(", ")' "$XRAY_CONF" 2>/dev/null \
             | sed 's/^/   使用的 geosite 分类: /' | grep -v '分类: $' || true
+        log "   当前分流档位: $(xray_profile_value)（$(xray_profile_desc "$(xray_profile_value)")）"
     else
         warn "未找到 $XRAY_CONF"
     fi
@@ -1731,7 +1911,7 @@ cmd_warp_upstream() {
     exec bash "${CATEACC_DIR}/warp-unlock.sh" "$@"
 }
 
-HELP_TOPICS="install repair guard upgrade-sh vendor sync update x restart patch unpatch ws-heartbeat strategy integrate unintegrate status verify uninstall warp-install warp-upstream env files compat"
+HELP_TOPICS="install repair guard upgrade-sh vendor sync update x restart patch unpatch ws-heartbeat strategy profile integrate unintegrate status verify uninstall warp-install warp-upstream env files compat"
 
 cmd_help() {
     local topic="${1:-}"
@@ -1770,6 +1950,7 @@ WARP 与分流细项
   patch | unpatch [--no-restart]  只加/只撤 Xray 分流补丁
   ws-heartbeat [秒]               给 WS 入站加心跳与 quic 嗅探
   strategy <ipv4|ipv6|auto>       修改 WARP 解析策略（默认 ipv4，修复 Gemini IP≠IP）
+  profile <show|set 档位>         选择哪些服务走 WARP: gemini | ai | streaming | all
   integrate | unintegrate         接入 / 撤销 233boy 主菜单第 11 项
 
 查看
@@ -1913,6 +2094,23 @@ xray-warp warp-upstream <enable|status|uninstall|-h>
   执行完请跑 sudo xray-warp repair 补回 ipv4 与其他适配。
 EOF
             ;;
+        profile)
+            cat <<EOF
+xray-warp profile [show | set <gemini|ai|streaming|all>]
+  gemini     默认。Google 全生态（登录/静态资源/API）+ Gemini 专用域名
+  ai         gemini + OpenAI/ChatGPT（geosite:openai + openai.com/chatgpt.com/oaistatic.com/oaiusercontent.com）
+             + Anthropic/Claude（geosite:anthropic + anthropic.com/claude.ai/claude.com）
+  streaming  Netflix（geosite:netflix + netflix.com/nflxvideo.net/nflximg.net/...）
+             + Disney+（geosite:disney + disneyplus.com/bamgrid.com/dssott.com/...）
+             + Spotify（geosite:spotify + spotify.com/scdn.co/spotifycdn.com/...）
+  all        以上全部（= AI + 流媒体）
+  交互选择: xray-warp profile choose（install 首次运行也会询问，回车默认 ai）
+  持久化: 写入 ${WARP_PROFILE_FILE}；set/choose 后立即重算 Xray 规则（xray -test 通过才写入并重启）。
+  临时覆盖: WARP_UNLOCK_PROFILE=ai sudo -E xray-warp repair
+  说明: 规则仍然按 geosite 可用性自动降级（缺 google-gemini → 去它；缺更多 → 只用显式域名）。
+        被送入 warp-out 的服务与 Gemini 共享同一 WARP 出口；同一会话内不要混用直连与 WARP。
+EOF
+            ;;
         uninstall)
             printf '%s\n' "xray-warp uninstall [--purge] [--yes]：关闭并删除 guard 单元 → unpatch Xray 分流 → 停掉并删除 cateacc-warp 服务与 ${WARP_DIR}（--purge 连带删除 /usr/local/bin/wireproxy 与 wgcf）。"
             ;;
@@ -1968,7 +2166,15 @@ EOF
 
 cmd_install_full() {
     need_root
+    if [ -n "$WARP_PROFILE_REQ" ]; then
+        case "$WARP_PROFILE_REQ" in gemini | ai | streaming | all) profile_write "$WARP_PROFILE_REQ" ;; *) die "--profile 只能是 gemini|ai|streaming|all" ;; esac
+        log "指定分流档位: ${WARP_PROFILE_REQ}（$(xray_profile_desc "$WARP_PROFILE_REQ")）"
+    fi
     warp_install_core
+    if [ "$DO_XRAY_PATCH" = 1 ] && [ -f "$XRAY_CONF" ] && [ -z "$WARP_PROFILE_REQ" ] && [ ! -f "$WARP_PROFILE_FILE" ]; then
+        log "首次安装：选择要解锁的服务（只写档位，稍后由 repair 一次性应用）"
+        profile_choose defer || true
+    fi
     if [ "$DO_XRAY_PATCH" = 1 ]; then
         if [ -f "$XRAY_CONF" ]; then
             log "应用 Xray 侧适配（分流规则 / WS 心跳 / 233boy 菜单 hook）..."
@@ -2030,6 +2236,7 @@ cmd_menu() {
         echo " 17) 重启服务（xray / warp / 全部）"
         echo " 18) 直通运行上游 CatEacc warp-unlock.sh（enable/status/uninstall）"
         echo " 19) 卸载（关闭守护 + 撤销 Xray 补丁 + 卸载 WARP）"
+        echo " 20) 切换分流档位（gemini / ai / streaming / all）"
         echo "  0) 退出"
         read -rp " 请选择: " pick || return 0
         case "$pick" in
@@ -2052,6 +2259,7 @@ cmd_menu() {
             17) read -rp " 重启 [all/xray/warp，默认 all]: " s || true; cmd_restart "${s:-all}" ;;
             18) read -rp " 上游 warp-unlock.sh 子命令 [enable/status/uninstall，默认 status]: " s || true; cmd_warp_upstream "${s:-status}" ;;
             19) cmd_uninstall_full ;;
+            20) profile_choose ;;
             0 | "") return 0 ;;
             *) warn "无效选项: $pick" ;;
         esac
@@ -2074,6 +2282,7 @@ main() {
                     --no-xray) DO_XRAY_PATCH=0 ;;
                     --no-restart) DO_RESTART=0 ;;
                     --no-guard) DO_GUARD=0 ;;
+                    --profile) shift; WARP_PROFILE_REQ="${1:-}" ;;
                     *) die "未知选项: $1" ;;
                 esac
                 shift
@@ -2103,6 +2312,7 @@ main() {
             ;;
         ws-heartbeat) cmd_ws_heartbeat "${1:-$WARP_WS_HEARTBEAT}" ;;
         strategy) cmd_strategy "${1:-}" ;;
+        profile) cmd_profile "${1:-show}" "${2:-}" ;;
         integrate) cmd_integrate ;;
         unintegrate) cmd_unintegrate ;;
         status) cmd_status ;;
