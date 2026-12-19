@@ -29,7 +29,7 @@
 # =============================================================================
 set -uo pipefail
 
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.3.1"
 
 # ---------- 可覆盖的默认值 ----------
 WARP_DIR="${WARP_DIR:-/etc/cateacc-warp}"                 # 与上游 warp-unlock.sh 一致，便于接管旧安装
@@ -381,11 +381,11 @@ cmd_warp_uninstall() {
 
 # ---------------------------------------------------------------------------
 # 分流域名清单（按类别分组；profile 决定哪些类别经 WARP 出站）
-#   gemini    : Google 全生态 + Gemini / AI Studio / Gemini API（默认，最稳）
-#   ai        : gemini + OpenAI/ChatGPT + Anthropic/Claude
+#   gemini    : Google 全生态 + Gemini / AI Studio / Gemini API（最小改动）
+#   ai        : gemini + OpenAI/ChatGPT + Anthropic/Claude（默认）
 #   streaming : Netflix + Disney+ + Spotify（WARP 是共享出口，流媒体不保证可用，需自测）
 #   all       : 以上全部
-# 档位来源: WARP_UNLOCK_PROFILE 环境变量 > ${WARP_PROFILE_FILE} > 默认 gemini
+# 档位来源: WARP_UNLOCK_PROFILE 环境变量 > ${WARP_PROFILE_FILE} > 默认 ai
 # ---------------------------------------------------------------------------
 EXPLICIT_GOOGLE=(
     "domain:gemini.google.com"
@@ -468,7 +468,7 @@ xray_profile_value() {
     if [ -z "$p" ] && [ -f "$WARP_PROFILE_FILE" ]; then
         p=$(head -n 1 "$WARP_PROFILE_FILE" 2>/dev/null | tr -d '[:space:]')
     fi
-    [ -n "$p" ] || p="gemini"
+    [ -n "$p" ] || p="ai"
     printf '%s' "$p"
 }
 
@@ -485,8 +485,8 @@ xray_profile_cats() {
 
 xray_profile_desc() {
     case "$1" in
-        gemini) echo "Google 全生态 + Gemini/AI Studio/API（默认）" ;;
-        ai) echo "Gemini/Google + OpenAI/ChatGPT + Anthropic/Claude" ;;
+        gemini) echo "Google 全生态 + Gemini/AI Studio/API（最小改动）" ;;
+        ai) echo "Gemini/Google + OpenAI/ChatGPT + Anthropic/Claude（默认）" ;;
         streaming) echo "Netflix + Disney+ + Spotify（WARP 共享出口，流媒体不保证可用）" ;;
         all) echo "以上全部（Google/Gemini + OpenAI + Anthropic + Netflix + Disney+ + Spotify）" ;;
         *) echo "未知档位" ;;
@@ -497,7 +497,7 @@ xray_profile_desc() {
 xray_domains_json() {
     local level="${1:-0}" profile="${2:-$(xray_profile_value)}" cats cat
     local -a all=()
-    cats=$(xray_profile_cats "$profile") || { profile="gemini"; cats="google"; }
+    cats=$(xray_profile_cats "$profile") || { profile="ai"; cats="google openai anthropic"; }
     for cat in $cats; do
         case "$cat" in
             google)
@@ -548,8 +548,8 @@ profile_choose() { # $1 = skip_patch(非空表示只写档位、由 repair 负�
     fi
     echo
     printf ' %s选择要经 Cloudflare WARP 解锁分流的服务%s\n' "$C_C" "$C_R"
-    echo "  1) 仅 Gemini / Google（默认，最小改动）"
-    echo "  2) AI 全家桶：Gemini + ChatGPT/OpenAI + Claude/Anthropic"
+    echo "  1) 仅 Gemini / Google（最小改动）"
+    echo "  2) AI 全家桶：Gemini + ChatGPT/OpenAI + Claude/Anthropic（默认）"
     echo "  3) 流媒体：Netflix + Disney+ + Spotify"
     echo "  4) 两者都要：AI 全家桶 + 流媒体"
     echo "  0) 取消（保持当前档位）"
@@ -2097,7 +2097,7 @@ EOF
         profile)
             cat <<EOF
 xray-warp profile [show | set <gemini|ai|streaming|all>]
-  gemini     默认。Google 全生态（登录/静态资源/API）+ Gemini 专用域名
+  gemini     最小改动。Google 全生态（登录/静态资源/API）+ Gemini 专用域名
   ai         gemini + OpenAI/ChatGPT（geosite:openai + openai.com/chatgpt.com/oaistatic.com/oaiusercontent.com）
              + Anthropic/Claude（geosite:anthropic + anthropic.com/claude.ai/claude.com）
   streaming  Netflix（geosite:netflix + netflix.com/nflxvideo.net/nflximg.net/...）

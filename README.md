@@ -73,7 +73,7 @@ sudo xray-warp help          # 总览帮助；sudo xray-warp help repair 看单�
 | `xray-warp unpatch [--no-restart]` | 撤销 Xray 分流补丁（还原到补丁前） |
 | `xray-warp ws-heartbeat [秒]` | 给 WS 入站加心跳 `heartbeatPeriod`（默认 30）并补嗅探 `quic` |
 | `xray-warp strategy <ipv4\|ipv6\|auto>` | 修改 WARP 的 `[Resolve] ResolveStrategy` 并重启（默认 `ipv4`） |
-| `xray-warp profile show` / `profile set <档位>` / `profile choose` | 选择哪些服务走 WARP：`gemini`（默认）/ `ai` / `streaming` / `all`；`choose` 是交互选择（AI / 流媒体 / 两者都要） |
+| `xray-warp profile show` / `profile set <档位>` / `profile choose` | 选择哪些服务走 WARP：`ai`（默认）/ `gemini` / `streaming` / `all`；`choose` 是交互选择（AI / 流媒体 / 两者都要） |
 | `xray-warp integrate` / `unintegrate` | 接入 / 撤销 233boy 主菜单第 11 项与 `xray warp` 分发 |
 | `xray-warp status` | 查看 WARP、Xray 补丁、WS 心跳、菜单接入、守护状态 |
 | `xray-warp verify` | 端到端自检 |
@@ -104,8 +104,8 @@ WARP 只有一个出口，所以“解锁”在 Xray 里就是“哪些域名走
 
 | 档位 | 走 WARP 的服务 | 说明 |
 |---|---|---|
-| `gemini`（默认） | Google 全生态 + Gemini / AI Studio / Gemini API / NotebookLM 等 | 最小改动；不把流媒体也绕到 WARP |
-| `ai` | `gemini` 的全部 + OpenAI/ChatGPT + Anthropic/Claude | 经 WARP 出口共享同一出口 IP，避免多出口被判异常 |
+| `gemini` | Google 全生态 + Gemini / AI Studio / Gemini API / NotebookLM 等 | 最小改动；不把 OpenAI/Claude/流媒体绕到 WARP |
+| `ai`（默认） | `gemini` 的全部 + OpenAI/ChatGPT + Anthropic/Claude | 开箱即用的默认档位；三类 AI 服务共用同一 WARP 出口 |
 | `streaming` | Netflix + Disney+ + Spotify（geosite:netflix / disney / spotify + 显式域名） | WARP 是共享出口，流媒体是否真解锁取决于出口 IP 信誉，**需自测**；不保证 |
 | `all` | AI + 流媒体 两者都要 | |
 
