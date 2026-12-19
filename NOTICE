@@ -1,0 +1,58 @@
+NOTICE / 许可与来源声明
+=========================
+
+xray-warp-sh 是一个把 Cloudflare WARP 解锁分流集成到 233boy/Xray 一键脚本
+（多配置布局）的独立工具。它不是 233boy/Xray 的完整分支，而是按其
+`/etc/xray/config.json`、`/etc/xray/conf/*.json`、`/etc/xray/bin/xray`、
+`/etc/xray/sh` 的目录与配置结构做适配，并通过 `xray-warp integrate`
+向 233boy 管理脚本注入一个「WARP 解锁分流」菜单项。
+
+来源、版权与许可对应关系
+-----------------------
+
+1) 233boy/Xray
+   * 上游: https://github.com/233boy/Xray
+   * 许可: GNU General Public License v3.0（GPL-3.0）
+   * 版权: 233boy 及其贡献者
+   * 使用方式: 本项目不复制其源码文件；菜单集成以文本锚点方式向已安装的
+     `/etc/xray/sh/src/core.sh`、`/etc/xray/sh/src/help.sh` 注入少量 hook 代码，
+     并按其 `mainmenu` / `is_main_menu()` / `main()` 分发逻辑挂载。
+     注入的 hook 代码由本项目原创，随本项目按 GPL-3.0 发布；
+     由于本项目与 GPL-3.0 程序结合并针对其结构设计，整体以 GPL-3.0 分发。
+
+2) CatEacc/vps-xray-runbook
+   * 上游: https://github.com/CatEacc/vps-xray-runbook
+   * 许可: MIT License（原文见 LICENSE.MIT）
+   * 版权: Copyright (c) 2026 CatEacc
+   * 使用方式: `xray-warp.sh` 中 WARP 安装相关函数（wgcf / wireproxy 下载安装、
+     WARP 注册、systemd 服务、状态检测、卸载清理）改编自其 `warp-unlock.sh`，
+     并保留 MIT 版权声明与许可全文。MIT 与 GPLv3 兼容：该部分随本项目整体
+     按 GPL-3.0 分发，仍可单独按 MIT 使用。
+
+3) 其余代码
+   * Xray 分流补丁（warp-out 出站 + Gemini/Google 路由规则 + 幂等清理 + 校验回滚）、
+     IPv4 解析策略修复、WS 心跳适配、端到端自检、CLI 与菜单集成、
+     本 README/NOTICE：本项目原创，按 GPL-3.0 分发。
+
+逐文件许可对照表
+----------------
+| 文件                     | 来源/性质                                        | 许可证                     |
+|--------------------------|--------------------------------------------------|----------------------------|
+| xray-warp.sh             | 原创为主；WARP 安装段改编自 CatEacc warp-unlock.sh | GPL-3.0（WARP 段兼有 MIT 来源声明） |
+| install.sh               | 原创安装器                                       | GPL-3.0                    |
+| README.md                | 原创文档                                         | GPL-3.0                    |
+| LICENSE                  | GNU GPL v3 全文                                  | GPL-3.0                    |
+| LICENSE.MIT              | CatEacc MIT 许可原文                             | MIT                        |
+| 注入到 233boy 脚本的 hook | 原创注入代码（运行时写入 GPL 程序）              | GPL-3.0                    |
+
+版权声明
+--------
+* Portions Copyright (c) 2026 CatEacc — MIT-licensed WARP installer logic,
+  adapted from warp-unlock.sh.
+* 233boy/Xray is Copyright (c) 233boy and contributors, GPL-3.0.
+  xray-warp-sh is an independent add-on and is not an official 233boy product.
+
+其他
+----
+* WARP 默认仅监听 127.0.0.1:40000；不要将端口暴露到公网。
+* 本项目与 Cloudflare、Google 无隶属关系，使用前请遵守当地法律与各服务条款。
