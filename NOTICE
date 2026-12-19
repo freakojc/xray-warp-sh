@@ -7,50 +7,70 @@ xray-warp-sh 是一个把 Cloudflare WARP 解锁分流集成到 233boy/Xray 一�
 `/etc/xray/sh` 的目录与配置结构做适配，并通过 `xray-warp integrate`
 向 233boy 管理脚本注入一个「WARP 解锁分流」菜单项。
 
+为了让项目在上游仓库不可用或不再更新时仍能独立运行与恢复，本仓库在 `vendor/`
+下保存了两份上游项目的原样快照（详见下文与各目录下的 VERSION、SHA256SUMS）：
+
+  vendor/233boy-xray/          233boy/Xray v1.37 管理脚本（release code.zip 原样，GPL-3.0）
+  vendor/cateacc-warp-unlock/  CatEacc/vps-xray-runbook 的 warp-unlock.sh（main 原样，MIT）
+
 来源、版权与许可对应关系
 -----------------------
 
 1) 233boy/Xray
    * 上游: https://github.com/233boy/Xray
-   * 许可: GNU General Public License v3.0（GPL-3.0）
+   * 许可: GNU General Public License v3.0（GPL-3.0，原文见 LICENSE 与 vendor/233boy-xray/LICENSE）
    * 版权: 233boy 及其贡献者
-   * 使用方式: 本项目不复制其源码文件；菜单集成以文本锚点方式向已安装的
-     `/etc/xray/sh/src/core.sh`、`/etc/xray/sh/src/help.sh` 注入少量 hook 代码，
-     并按其 `mainmenu` / `is_main_menu()` / `main()` 分发逻辑挂载。
-     注入的 hook 代码由本项目原创，随本项目按 GPL-3.0 发布；
-     由于本项目与 GPL-3.0 程序结合并针对其结构设计，整体以 GPL-3.0 分发。
+   * 使用方式:
+     a) `vendor/233boy-xray/` 是上游 release `code.zip` 的原样快照，按 GPL-3.0 再分发，
+        保留上游 LICENSE 与 README；`xray-warp upgrade-sh` 可在离线/上游消失时把它安装到
+        `/etc/xray/sh` 使用，默认则优先拉取上游最新 release 再注入本项目适配。
+     b) 本项目的 `integrate`/`repair` 以文本锚点向已安装的 `/etc/xray/sh/src/core.sh`、
+        `help.sh` 注入少量 hook 代码，并按其 `mainmenu` / `is_main_menu()` / `main()`
+        分发逻辑挂载。注入的 hook 代码由本项目原创，随本项目按 GPL-3.0 发布。
+     c) 由于本项目与 GPL-3.0 程序结合并再分发其快照，整体以 GPL-3.0 分发。
 
 2) CatEacc/vps-xray-runbook
    * 上游: https://github.com/CatEacc/vps-xray-runbook
-   * 许可: MIT License（原文见 LICENSE.MIT）
+   * 许可: MIT License（原文见 LICENSE.MIT、vendor/cateacc-warp-unlock/LICENSE）
    * 版权: Copyright (c) 2026 CatEacc
-   * 使用方式: `xray-warp.sh` 中 WARP 安装相关函数（wgcf / wireproxy 下载安装、
-     WARP 注册、systemd 服务、状态检测、卸载清理）改编自其 `warp-unlock.sh`，
-     并保留 MIT 版权声明与许可全文。MIT 与 GPLv3 兼容：该部分随本项目整体
-     按 GPL-3.0 分发，仍可单独按 MIT 使用。
+   * 使用方式:
+     a) `xray-warp.sh` 中 WARP 安装相关函数（wgcf / wireproxy 下载安装、WARP 注册、
+        systemd 服务、状态检测、卸载清理）改编自其 `warp-unlock.sh`，并保留 MIT 版权声明
+        与许可全文。MIT 与 GPLv3 兼容：该部分随本项目整体按 GPL-3.0 分发，仍可单独按 MIT 使用。
+     b) `vendor/cateacc-warp-unlock/warp-unlock.sh` 是上游 main 分支原样快照，按 MIT 许可
+        保留版权与许可声明再分发；仅供比对、同步与 `xray-warp warp-upstream` 直通运行，
+        不是本工具的运行依赖。
 
-3) 其余代码
+3) 其余代码（本项目原创）
    * Xray 分流补丁（warp-out 出站 + Gemini/Google 路由规则 + 幂等清理 + 校验回滚）、
      `repair` 一键修复与 `guard` 自动守护（systemd path/service 单元生成）、
-     `upgrade-sh` 就地升级 233boy 管理脚本、IPv4 解析策略修复、WS 心跳适配、
-     端到端自检、CLI 与菜单集成、本 README/NOTICE：本项目原创，按 GPL-3.0 分发。
+     `upgrade-sh` 安装/升级/内置快照回退、`vendor` 快照校验、`sync` 上游同步、
+     `warp-upstream` 直通、IPv4 解析策略修复、WS 心跳适配、端到端自检、CLI/help 与菜单集成、
+     本 README/NOTICE：本项目原创，按 GPL-3.0 分发。
 
 逐文件许可对照表
 ----------------
-| 文件                     | 来源/性质                                        | 许可证                     |
-|--------------------------|--------------------------------------------------|----------------------------|
-| xray-warp.sh             | 原创为主；WARP 安装段改编自 CatEacc warp-unlock.sh | GPL-3.0（WARP 段兼有 MIT 来源声明） |
-| install.sh               | 原创安装器                                       | GPL-3.0                    |
-| README.md                | 原创文档                                         | GPL-3.0                    |
-| LICENSE                  | GNU GPL v3 全文                                  | GPL-3.0                    |
-| LICENSE.MIT              | CatEacc MIT 许可原文                             | MIT                        |
-| 注入到 233boy 脚本的 hook | 原创注入代码（运行时写入 GPL 程序）              | GPL-3.0                    |
+| 文件 / 目录                                   | 来源/性质                                             | 许可证                              |
+|-----------------------------------------------|-------------------------------------------------------|-------------------------------------|
+| xray-warp.sh                                  | 原创为主；WARP 安装段改编自 CatEacc warp-unlock.sh      | GPL-3.0（WARP 段兼有 MIT 来源声明）  |
+| install.sh                                    | 原创安装器（同时复制 vendor 快照到 /usr/local/share）   | GPL-3.0                             |
+| README.md                                     | 原创文档                                              | GPL-3.0                             |
+| LICENSE                                       | GNU GPL v3 全文                                       | GPL-3.0                             |
+| LICENSE.MIT                                   | CatEacc MIT 许可原文                                   | MIT                                 |
+| vendor/233boy-xray/**                         | 233boy/Xray v1.37 release code.zip 原样快照            | GPL-3.0（上游 LICENSE 随附）         |
+| vendor/cateacc-warp-unlock/warp-unlock.sh     | CatEacc/vps-xray-runbook warp-unlock.sh 原样快照       | MIT（Copyright (c) 2026 CatEacc）    |
+| vendor/cateacc-warp-unlock/LICENSE            | CatEacc MIT 许可原文                                   | MIT                                 |
+| 注入到 233boy 脚本的 hook                      | 原创注入代码（运行时写入 GPL 程序）                     | GPL-3.0                             |
+
+快照的版本、提交与校验和记录在各 vendor 子目录的 VERSION 与 SHA256SUMS 中；
+`xray-warp vendor check` 可校验完整性，`xray-warp sync` 可把上游最新版重新同步进仓库副本。
 
 版权声明
 --------
-* Portions Copyright (c) 2026 CatEacc — MIT-licensed WARP installer logic,
-  adapted from warp-unlock.sh.
-* 233boy/Xray is Copyright (c) 233boy and contributors, GPL-3.0.
+* Portions Copyright (c) 2026 CatEacc — MIT-licensed WARP installer logic and
+  warp-unlock.sh snapshot, from https://github.com/CatEacc/vps-xray-runbook.
+* 233boy/Xray is Copyright (c) 233boy and contributors, GPL-3.0; vendored snapshot
+  under vendor/233boy-xray/ keeps its upstream LICENSE and README.
   xray-warp-sh is an independent add-on and is not an official 233boy product.
 
 其他

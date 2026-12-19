@@ -1,0 +1,6 @@
+upstream: 233boy/Xray
+upstream_repo: https://github.com/233boy/Xray
+version: v1.37
+release_url: https://github.com/233boy/Xray/releases/tag/v1.37
+vendored_at: 2026-12-20
+note: 上游发布包 code.zip 的原样快照（GPL-3.0），供 xray-warp-sh 离线安装/恢复与上游不可用时的回退使用

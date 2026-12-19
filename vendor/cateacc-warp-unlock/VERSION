@@ -1,0 +1,9 @@
+upstream: CatEacc/vps-xray-runbook
+upstream_repo: https://github.com/CatEacc/vps-xray-runbook
+upstream_file: warp-unlock.sh
+upstream_branch: main
+upstream_commit: a9544c85e29894a4419b7eff7c6887ecdb6d65f7
+sha256: cd0f57909f756c9fc44199806a11e00dc241b0f229edaa688f00ac3305ac19a3
+vendored_at: 2026-12-20
+license: MIT (see LICENSE in this directory and LICENSE.MIT at repo root)
+note: 原版 warp-unlock.sh 快照（MIT, Copyright (c) 2026 CatEacc）。xray-warp.sh 的 WARP 段基于它改写（增加 [Resolve] ResolveStrategy、等待与校验等），此快照用于比对、离线直通运行与同步。

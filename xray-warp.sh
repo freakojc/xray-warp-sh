@@ -29,7 +29,7 @@
 # =============================================================================
 set -uo pipefail
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 
 # ---------- 可覆盖的默认值 ----------
 WARP_DIR="${WARP_DIR:-/etc/cateacc-warp}"                 # 与上游 warp-unlock.sh 一致，便于接管旧安装
@@ -49,6 +49,13 @@ XRAY_BIN="${XRAY_BIN:-}"
 XRAY_SH_DIR="${XRAY_SH_DIR:-/etc/xray/sh}"
 XRAY_MGR_BIN="${XRAY_MGR_BIN:-/usr/local/bin/xray}"
 XRAY_WARP_BIN="${XRAY_WARP_BIN:-/usr/local/bin/xray-warp}"
+XRAY_WARP_VENDOR_DIR="${XRAY_WARP_VENDOR_DIR:-/usr/local/share/xray-warp-sh/vendor/233boy-xray}"
+XRAY_WARP_CATEACC_DIR="${XRAY_WARP_CATEACC_DIR:-/usr/local/share/xray-warp-sh/vendor/cateacc-warp-unlock}"
+XRAY_WARP_REPO_DIR="${XRAY_WARP_REPO_DIR:-}"
+CATEACC_DIR=""
+VENDOR_DIR=""
+SELF_SRC="${BASH_SOURCE[0]:-$0}"
+SELF_DIR="$(cd "$(dirname "$SELF_SRC")" 2>/dev/null && pwd)" || SELF_DIR=""
 
 DO_RESTART=1
 DO_XRAY_PATCH=1
@@ -1182,76 +1189,211 @@ cmd_repair() {
     return 0
 }
 
-# 就地升级 233boy/Xray 管理脚本：只替换 /etc/xray/sh（脚本目录），不碰
-#   /etc/xray/config.json、/etc/xray/conf、/etc/xray/bin、systemd unit、Caddy、证书
-cmd_upgrade_sh() {
-    need_root
-    need_cmd curl
-    [ -d "$XRAY_SH_DIR" ] || die "找不到 233boy 脚本目录 $XRAY_SH_DIR（请先安装 233boy/Xray）"
-    local tag=""
-    if [ "${1:-}" = "--tag" ]; then tag="${2:-}"; elif [ $# -gt 0 ] && [[ "$1" != -* ]]; then tag="$1"; fi
-    if [ -z "$tag" ]; then
-        tag=$(github_latest_tag "https://api.github.com/repos/233boy/Xray/releases/latest" || true)
+# =============================================================================
+# 233boy/Xray 管理脚本的安装、升级与内置快照（离线可用）
+#   - 上游 233boy/Xray（GPL-3.0）仓库：https://github.com/233boy/Xray
+#   - 本仓库 vendor/233boy-xray/ 是其 release 的原样快照，装到
+#     /usr/local/share/xray-warp-sh/vendor/233boy-xray（由 install.sh 复制）。
+#   - 默认走上游最新 release；上游不可达（仓库消失/网络受限）时自动回退内置快照，
+#     也可显式 --vendored 离线安装/恢复。两种来源都只替换 /etc/xray/sh，
+#     不碰 /etc/xray/config.json、/etc/xray/conf、/etc/xray/bin、systemd unit、Caddy、证书。
+# =============================================================================
+
+# 定位内置快照目录；找到则设置全局 VENDOR_DIR
+find_vendor_dir() {
+    local c
+    for c in "$XRAY_WARP_VENDOR_DIR" "${SELF_DIR}/vendor/233boy-xray" "${SELF_DIR}/../vendor/233boy-xray"; do
+        [ -n "$c" ] || continue
+        if [ -f "$c/xray.sh" ] && [ -f "$c/src/core.sh" ] && [ -f "$c/src/init.sh" ]; then
+            VENDOR_DIR="$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+vendor_version() {
+    local v=""
+    if [ -n "$VENDOR_DIR" ] && [ -f "$VENDOR_DIR/VERSION" ]; then
+        v=$(sed -n 's/^version:[[:space:]]*//p' "$VENDOR_DIR/VERSION" | head -n 1)
     fi
-    [ -n "$tag" ] || die "获取 233boy/Xray 最新版本失败；可手动指定: xray-warp upgrade-sh v1.37"
-    local tmp; tmp=$(mktemp -d) || die "mktemp 失败"
-    local url="https://github.com/233boy/Xray/releases/download/${tag}/code.zip"
-    log "下载 233boy/Xray 管理脚本 ${tag} ..."
-    if ! curl -fsSL --connect-timeout 10 --max-time 120 -o "$tmp/code.zip" "$url"; then
-        rm -rf "$tmp"; die "下载失败: $url"
-    fi
-    mkdir -p "$tmp/extract"
+    printf '%s' "${v:-内置快照}"
+}
+
+extract_zip() { # $1=zip 路径 $2=目标目录
+    mkdir -p "$2" || return 1
     if command -v unzip >/dev/null 2>&1; then
-        unzip -qo "$tmp/code.zip" -d "$tmp/extract" || { rm -rf "$tmp"; die "解压 code.zip 失败"; }
+        unzip -qo "$1" -d "$2"
     elif command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
-            "$tmp/code.zip" "$tmp/extract" || { rm -rf "$tmp"; die "解压 code.zip 失败"; }
+        python3 -c 'import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2"
     else
-        rm -rf "$tmp"; die "缺少 unzip（或 python3）"
+        warn "缺少 unzip 和 python3，无法解压 code.zip"
+        return 1
     fi
-    local root="$tmp/extract"
-    if [ ! -f "$root/src/core.sh" ]; then
-        local cand
-        cand=$(find "$root" -maxdepth 3 -path '*/src/core.sh' -print -quit 2>/dev/null || true)
-        if [ -n "$cand" ]; then root=$(dirname "$(dirname "$cand")"); fi
+}
+
+locate_233boy_root() { # $1=解压根目录；成功时输出脚本树根路径
+    local base="$1" cand
+    if [ -f "$base/src/core.sh" ] && [ -f "$base/xray.sh" ]; then
+        printf '%s\n' "$base"
+        return 0
     fi
-    [ -f "$root/src/core.sh" ] && [ -f "$root/src/init.sh" ] || { rm -rf "$tmp"; die "code.zip 结构不符合预期（找不到 src/core.sh）"; }
-    local f
+    cand=$(find "$base" -maxdepth 3 -type f -path '*/src/core.sh' -print -quit 2>/dev/null || true)
+    if [ -n "$cand" ]; then
+        dirname "$(dirname "$cand")"
+        return 0
+    fi
+    return 1
+}
+
+# 把已解压好的脚本树 $1 安装到 $XRAY_SH_DIR（来源标签 $2）；校验不过自动回滚
+install_233boy_tree() {
+    local root="$1" label="$2"
+    local f rel bak="" okv base_ok=0
+
     for f in "$root"/*.sh "$root"/src/*.sh; do
         [ -f "$f" ] || continue
-        bash -n "$f" || { rm -rf "$tmp"; die "新脚本语法校验失败: $f"; }
+        bash -n "$f" || die "脚本语法校验失败: $f"
     done
-    local bak="${XRAY_SH_DIR}.bak.$(date +%Y%m%d-%H%M%S)"
-    cp -a "$XRAY_SH_DIR" "$bak" || { rm -rf "$tmp"; die "备份 ${XRAY_SH_DIR} 失败"; }
-    # 基线：旧脚本在当前环境能否正常运行 version（若旧脚本本身跑不起来，就不拿运行校验卡新脚本）
-    local base_ok=1
-    "$XRAY_SH_DIR/xray.sh" version >/dev/null 2>&1 || base_ok=0
-    # 只替换脚本目录内容；服务端配置、核心、证书、Caddy、systemd unit 一律不动
-    rm -rf "$XRAY_SH_DIR/src"
-    local rel
-    ( cd "$root" && find . -type f -print ) | while IFS= read -r rel; do
+
+    if [ -d "$XRAY_SH_DIR" ]; then
+        bak="${XRAY_SH_DIR}.bak.$(date +%Y%m%d-%H%M%S)"
+        if [ -e "$bak" ]; then bak="${bak}.$$"; fi
+        cp -a "$XRAY_SH_DIR" "$bak" || die "备份 ${XRAY_SH_DIR} 失败"
+        "$XRAY_SH_DIR/xray.sh" version >/dev/null 2>&1 && base_ok=1
+        log "旧脚本已备份: $bak"
+        rm -rf "$XRAY_SH_DIR/src"
+    else
+        mkdir -p "$XRAY_SH_DIR" || die "无法创建 $XRAY_SH_DIR"
+        log "本机没有 ${XRAY_SH_DIR}，将全新安装 233boy/Xray 管理脚本"
+    fi
+
+    local tmplist="${TMPDIR:-/tmp}/xray-warp-filelist.$$"
+    ( cd "$root" && find . -type f -print > "$tmplist" ) || { rm -f "$tmplist"; die "列出脚本文件失败"; }
+    while IFS= read -r rel; do
         rel="${rel#./}"
-        mkdir -p "$XRAY_SH_DIR/$(dirname "$rel")"
-        cp -a "$root/$rel" "$XRAY_SH_DIR/$rel" || exit 1
-    done
+        mkdir -p "$XRAY_SH_DIR/$(dirname "$rel")" || { rm -f "$tmplist"; die "创建目录失败: $rel"; }
+        cp -a "$root/$rel" "$XRAY_SH_DIR/$rel" || { rm -f "$tmplist"; die "复制脚本失败: $rel"; }
+    done < "$tmplist"
+    rm -f "$tmplist"
     chmod +x "$XRAY_SH_DIR/xray.sh" "$XRAY_SH_DIR/install.sh" 2>/dev/null || true
+
     if [ ! -e "$XRAY_MGR_BIN" ] && [ ! -L "$XRAY_MGR_BIN" ]; then
         mkdir -p "$(dirname "$XRAY_MGR_BIN")" 2>/dev/null || true
-        ln -sf "$XRAY_SH_DIR/xray.sh" "$XRAY_MGR_BIN"
+        ln -sf "$XRAY_SH_DIR/xray.sh" "$XRAY_MGR_BIN" 2>/dev/null \
+            && log "已建立命令入口: $XRAY_MGR_BIN → ${XRAY_SH_DIR}/xray.sh"
     fi
-    local okv=1
-    if ! bash -n "$XRAY_SH_DIR/xray.sh" || ! bash -n "$XRAY_SH_DIR/src/core.sh"; then okv=0; fi
-    if [ "$okv" = 1 ] && [ "$base_ok" = 1 ] && ! "$XRAY_SH_DIR/xray.sh" version >/dev/null 2>&1; then okv=0; fi
+
+    okv=1
+    bash -n "$XRAY_SH_DIR/xray.sh" || okv=0
+    bash -n "$XRAY_SH_DIR/src/core.sh" || okv=0
+    [ -f "$XRAY_SH_DIR/src/init.sh" ] || okv=0
+    if [ "$okv" = 1 ] && [ "$base_ok" = 1 ] && ! "$XRAY_SH_DIR/xray.sh" version >/dev/null 2>&1; then
+        okv=0
+    fi
     if [ "$okv" != 1 ]; then
-        rm -rf "$XRAY_SH_DIR"; cp -a "$bak" "$XRAY_SH_DIR"
-        rm -rf "$tmp"
-        die "新脚本未通过运行校验，已回滚 ${XRAY_SH_DIR}（备份保留: $bak）"
+        if [ -n "$bak" ]; then
+            rm -rf "$XRAY_SH_DIR"
+            cp -a "$bak" "$XRAY_SH_DIR"
+            die "新脚本未通过校验，已回滚 ${XRAY_SH_DIR}（备份: $bak）"
+        fi
+        die "新脚本未通过校验（本次为全新安装，无回滚点）。请检查来源目录: $root"
     fi
-    rm -rf "$tmp"
-    ok "233boy/Xray 管理脚本已升级到 ${tag}（旧脚本备份: $bak）"
-    log "配置/核心/Caddy/证书均未改动；正在重新注入 xray-warp 适配..."
+    ok "233boy/Xray 管理脚本已就位: ${label}（目录: ${XRAY_SH_DIR}）"
+}
+
+# 安装/升级 233boy/Xray 管理脚本：默认上游最新，失败自动回退内置快照
+cmd_upgrade_sh() {
+    local mode="auto" tag="" arg
+    while [ $# -gt 0 ]; do
+        arg="$1"
+        case "$arg" in
+            --vendored | --local | --offline) mode="local" ;;
+            --upstream | --remote) mode="remote" ;;
+            --tag) shift; tag="${1:-}" ;;
+            -h | --help) cmd_help upgrade-sh; return 0 ;;
+            v[0-9]* | [0-9]*) tag="$arg" ;;
+            *) die "未知参数: $arg（用法: xray-warp upgrade-sh [--vendored|--upstream] [标签|-v 标签]）" ;;
+        esac
+        shift
+    done
+    need_root
+
+    local tmp="" root="" label=""
+    if [ "$mode" != "local" ]; then
+        need_cmd curl
+        [ -n "$tag" ] || tag=$(github_latest_tag "https://api.github.com/repos/233boy/Xray/releases/latest" || true)
+        if [ -n "$tag" ]; then
+            tmp=$(mktemp -d) || die "mktemp 失败"
+            log "尝试从上游获取 233boy/Xray 脚本 ${tag} ..."
+            if curl -fsSL --connect-timeout 10 --max-time 120 -o "$tmp/code.zip" \
+                "https://github.com/233boy/Xray/releases/download/${tag}/code.zip" \
+                && extract_zip "$tmp/code.zip" "$tmp/extract"; then
+                root=$(locate_233boy_root "$tmp/extract" || true)
+            fi
+        fi
+        if [ -z "$root" ]; then
+            if [ "$mode" = "remote" ]; then
+                [ -n "$tmp" ] && rm -rf "$tmp"
+                die "从上游获取失败（tag=${tag:-未知}）。可改用内置快照: xray-warp upgrade-sh --vendored"
+            fi
+            warn "无法从上游获取 233boy/Xray 脚本（仓库消失/网络受限），改用内置快照..."
+        fi
+    fi
+
+    if [ -z "$root" ]; then
+        [ -n "$tmp" ] && rm -rf "$tmp"
+        find_vendor_dir || die "未找到内置 233boy/Xray 快照。请设置 XRAY_WARP_VENDOR_DIR，或先运行 install.sh 把快照装到 ${XRAY_WARP_VENDOR_DIR}"
+        root="$VENDOR_DIR"
+        label="vendor $(vendor_version)"
+    else
+        label="upstream ${tag}"
+    fi
+
+    install_233boy_tree "$root" "$label"
+    [ -n "$tmp" ] && rm -rf "$tmp"
+
+    log "重新注入 xray-warp 适配（分流规则 / WS 心跳 / 菜单 hook）..."
     QUIET=0
     cmd_repair
+}
+
+# 内置快照的状态与完整性校验
+cmd_vendor() {
+    local act="${1:-status}"
+    if ! find_vendor_dir; then
+        warn "未找到内置 233boy/Xray 快照（查找顺序: ${XRAY_WARP_VENDOR_DIR}、${SELF_DIR}/vendor/233boy-xray）"
+        log "请先运行 install.sh（会把 vendor/233boy-xray 复制到 ${XRAY_WARP_VENDOR_DIR}），或在仓库目录里直接执行本脚本"
+        return 1
+    fi
+    log "233boy 快照: $VENDOR_DIR"
+    [ -f "$VENDOR_DIR/VERSION" ] && sed 's/^/  /' "$VENDOR_DIR/VERSION"
+    if find_cateacc_dir; then
+        log "CatEacc 快照: ${CATEACC_DIR}/warp-unlock.sh"
+        [ -f "$CATEACC_DIR/VERSION" ] && grep -E '^(upstream|upstream_commit|sha256|license):' "$CATEACC_DIR/VERSION" | sed 's/^/  /'
+    fi
+    if [ "$act" = "check" ]; then
+        if [ -f "$VENDOR_DIR/SHA256SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
+            if ( cd "$VENDOR_DIR" && sha256sum -c --quiet SHA256SUMS ); then
+                ok "快照文件完整性校验通过（SHA256SUMS）"
+            else
+                warn "快照文件校验失败，可能被改动；可重新执行 install.sh"
+                return 1
+            fi
+        else
+            warn "缺少 sha256sum 或 SHA256SUMS，跳过校验"
+        fi
+        if find_cateacc_dir && [ -f "$CATEACC_DIR/SHA256SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
+            if ( cd "$CATEACC_DIR" && sha256sum -c --quiet SHA256SUMS ); then
+                ok "CatEacc warp-unlock 快照校验通过（SHA256SUMS）"
+            else
+                warn "CatEacc warp-unlock 快照校验失败，可能被改动；可重新执行 install.sh 或 sync"
+                return 1
+            fi
+        fi
+        [ -d "$XRAY_SH_DIR" ] && log "当前已安装脚本版本: $(sed -n 's/^is_sh_ver=//p' "$XRAY_SH_DIR/xray.sh" 2>/dev/null | head -n 1)"
+    fi
+    return 0
 }
 
 # 透传 233boy 管理脚本命令（如: xray-warp x status / xray-warp x update core / xray-warp x log）
@@ -1374,6 +1516,16 @@ cmd_status() {
             warn "233boy 菜单接入: 未接入 → 执行: sudo xray-warp integrate（或 sudo xray-warp repair）"
         fi
     fi
+    if find_vendor_dir; then
+        log "内置 233boy 脚本快照: ${VENDOR_DIR}（$(vendor_version)）"
+    else
+        warn "未找到内置 233boy 脚本快照（install.sh 会装到 ${XRAY_WARP_VENDOR_DIR}）"
+    fi
+    if find_cateacc_dir; then
+        log "内置 CatEacc warp-unlock 快照: ${CATEACC_DIR}/warp-unlock.sh（可用 xray-warp warp-upstream status）"
+    else
+        warn "未找到 CatEacc warp-unlock 快照（${XRAY_WARP_CATEACC_DIR}）"
+    fi
     guard_report
 }
 
@@ -1430,36 +1582,388 @@ cmd_verify() {
     log "  4) 升级过 233boy 之后先 sudo xray-warp repair（或开启 guard 自动修复）"
 }
 
+# =============================================================================
+# 上游快照：同步（跟进上游更新）与直通运行（沿用上游脚本）
+#   - vendor/233boy-xray        : 233boy/Xray release 原样快照（GPL-3.0）
+#   - vendor/cateacc-warp-unlock: CatEacc/vps-xray-runbook 的 warp-unlock.sh（MIT）
+#   本工具的 WARP 逻辑已按调测结果改写（ResolveStrategy、幂等 repair 等），
+#   上游脚本只作为“仍可取用/可比对/可直通运行”的兜底，不再是运行依赖。
+# =============================================================================
+
+find_cateacc_dir() {
+    local c
+    for c in "$XRAY_WARP_CATEACC_DIR" "${SELF_DIR}/vendor/cateacc-warp-unlock" "${SELF_DIR}/../vendor/cateacc-warp-unlock" "${VENDOR_DIR:-}/../cateacc-warp-unlock"; do
+        [ -n "$c" ] || continue
+        if [ -f "$c/warp-unlock.sh" ]; then
+            CATEACC_DIR="$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 把上游最新代码同步进本地仓库副本的 vendor/（不改变运行逻辑，只是保留快照）
+cmd_sync() {
+    local only="all" dry=0 dest="" c
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --only) shift; only="${1:-all}" ;;
+            --dest) shift; dest="${1:-}" ;;
+            --dry-run) dry=1 ;;
+            -h | --help) cmd_help sync; return 0 ;;
+            *) die "未知参数: $1（sync 支持 --only all|233boy|cateacc --dest 目录 --dry-run）" ;;
+        esac
+        shift || true
+    done
+    need_cmd curl
+    if [ -z "$dest" ]; then
+        for c in "$XRAY_WARP_REPO_DIR" "$SELF_DIR" "$PWD"; do
+            [ -n "$c" ] || continue
+            if [ -d "$c/vendor" ]; then dest="$c"; break; fi
+        done
+    fi
+    [ -n "$dest" ] && [ -d "$dest/vendor" ] || die "找不到仓库副本的 vendor 目录。请先 cd 到 xray-warp-sh 仓库目录，或用 --dest /path 指定"
+
+    local tmp; tmp=$(mktemp -d) || die "mktemp 失败"
+    local changed=0
+
+    if [ "$only" = "all" ] || [ "$only" = "cateacc" ]; then
+        log "同步上游 CatEacc/vps-xray-runbook 的 warp-unlock.sh ..."
+        local raw="https://raw.githubusercontent.com/CatEacc/vps-xray-runbook/main"
+        local sha=""
+        if curl -fsSL --max-time 60 -o "$tmp/warp-unlock.sh" "$raw/warp-unlock.sh"; then
+            curl -fsSL --max-time 60 -o "$tmp/LICENSE" "$raw/LICENSE" || warn "上游 LICENSE 下载失败"
+            sha=$(curl -fsSL --max-time 30 "$raw/warp-unlock.sh" 2>/dev/null | sha256sum | cut -d' ' -f1)
+            local cur=""
+            if [ -f "$dest/vendor/cateacc-warp-unlock/warp-unlock.sh" ]; then
+                cur=$(sha256sum "$dest/vendor/cateacc-warp-unlock/warp-unlock.sh" | cut -d' ' -f1)
+            fi
+            if [ "$dry" = 1 ]; then
+                if [ "$cur" = "$sha" ]; then log "[dry-run] warp-unlock.sh 已是最新"; else warn "[dry-run] warp-unlock.sh 有更新（sha ${cur:0:12}… → ${sha:0:12}…）"; fi
+            else
+                mkdir -p "$dest/vendor/cateacc-warp-unlock"
+                cp -f "$tmp/warp-unlock.sh" "$dest/vendor/cateacc-warp-unlock/warp-unlock.sh"
+                [ -f "$tmp/LICENSE" ] && cp -f "$tmp/LICENSE" "$dest/vendor/cateacc-warp-unlock/LICENSE"
+                local lc
+                lc=$(curl -fsSL --max-time 30 "https://api.github.com/repos/CatEacc/vps-xray-runbook/commits?path=warp-unlock.sh&per_page=1" | grep -m1 '"sha"' | cut -d'"' -f4)
+                cat > "$dest/vendor/cateacc-warp-unlock/VERSION" <<VEOF
+upstream: CatEacc/vps-xray-runbook
+upstream_repo: https://github.com/CatEacc/vps-xray-runbook
+upstream_file: warp-unlock.sh
+upstream_branch: main
+upstream_commit: ${lc:-unknown}
+sha256: ${sha}
+vendored_at: $(date +%F)
+license: MIT (see LICENSE in this directory and LICENSE.MIT at repo root)
+note: 本工具的 WARP 逻辑基于该脚本改写（增加 [Resolve] ResolveStrategy 等修复），此快照仅用于比对与兜底
+VEOF
+                ( cd "$dest/vendor/cateacc-warp-unlock" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS )
+                changed=1
+                ok "已更新 vendor/cateacc-warp-unlock（sha256 ${sha:0:12}…）"
+            fi
+        else
+            warn "warp-unlock.sh 下载失败，跳过"
+        fi
+    fi
+
+    if [ "$only" = "all" ] || [ "$only" = "233boy" ]; then
+        log "同步上游 233boy/Xray 管理脚本快照 ..."
+        local tag; tag=$(github_latest_tag "https://api.github.com/repos/233boy/Xray/releases/latest" || true)
+        if [ -z "$tag" ]; then
+            warn "获取 233boy/Xray 最新版本失败，跳过"
+        elif curl -fsSL --max-time 120 -o "$tmp/code.zip" "https://github.com/233boy/Xray/releases/download/${tag}/code.zip" \
+            && extract_zip "$tmp/code.zip" "$tmp/extract"; then
+            local root; root=$(locate_233boy_root "$tmp/extract" || true)
+            if [ -z "$root" ]; then
+                warn "code.zip 结构异常，跳过"
+            else
+                local old=""
+                [ -f "$dest/vendor/233boy-xray/VERSION" ] && old=$(sed -n 's/^version:[[:space:]]*//p' "$dest/vendor/233boy-xray/VERSION" | head -n 1)
+                if [ "$dry" = 1 ]; then
+                    if [ "$old" = "$tag" ]; then log "[dry-run] 233boy 快照已是 $tag"; else warn "[dry-run] 233boy 快照可更新: ${old:-无} → $tag"; fi
+                else
+                    rm -rf "$dest/vendor/233boy-xray"
+                    mkdir -p "$dest/vendor/233boy-xray"
+                    ( cd "$root" && find . -type f -print ) | while IFS= read -r rel; do
+                        rel="${rel#./}"
+                        mkdir -p "$dest/vendor/233boy-xray/$(dirname "$rel")"
+                        cp -a "$root/$rel" "$dest/vendor/233boy-xray/$rel"
+                    done
+                    local lc
+                    lc=$(curl -fsSL --max-time 30 "https://api.github.com/repos/233boy/Xray/commits?per_page=1" | grep -m1 '"sha"' | cut -d'"' -f4)
+                    cat > "$dest/vendor/233boy-xray/VERSION" <<VEOF
+upstream: 233boy/Xray
+upstream_repo: https://github.com/233boy/Xray
+version: ${tag}
+release_url: https://github.com/233boy/Xray/releases/tag/${tag}
+default_branch_commit: ${lc:-unknown}
+vendored_at: $(date +%F)
+license: GPL-3.0 (see LICENSE in this directory)
+note: 上游 release code.zip 的原样快照；安装/升级请用 xray-warp upgrade-sh（会随后自动 repair 注入适配）
+VEOF
+                    ( cd "$dest/vendor/233boy-xray" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS )
+                    changed=1
+                    ok "已更新 vendor/233boy-xray → $tag"
+                fi
+            fi
+        else
+            warn "233boy code.zip 下载失败，跳过"
+        fi
+    fi
+
+    rm -rf "$tmp"
+    if [ "$dry" = 1 ]; then
+        log "[dry-run] 未写入任何文件"
+        return 0
+    fi
+    if [ "$changed" = 1 ] && [ -d "$dest/.git" ] && command -v git >/dev/null 2>&1; then
+        log "仓库变更（可自行 git commit/push）:"
+        git -C "$dest" status --short vendor | sed 's/^/  /'
+    fi
+    ok "同步完成"
+}
+
+# 直接运行上游 CatEacc warp-unlock.sh（保持与上游用法一致；跑完记得 repair）
+cmd_warp_upstream() {
+    find_cateacc_dir || die "未找到上游 warp-unlock.sh 快照（查找: ${XRAY_WARP_CATEACC_DIR} 或 vendor/cateacc-warp-unlock）"
+    log "上游脚本: ${CATEACC_DIR}/warp-unlock.sh（MIT, CatEacc/vps-xray-runbook）"
+    log "提示: 上游版本不会写入 [Resolve] ResolveStrategy；执行 enable 后请再运行 sudo xray-warp repair"
+    exec bash "${CATEACC_DIR}/warp-unlock.sh" "$@"
+}
+
+HELP_TOPICS="install repair guard upgrade-sh vendor sync update x restart patch unpatch ws-heartbeat strategy integrate unintegrate status verify uninstall warp-install warp-upstream env files compat"
+
 cmd_help() {
-    cat <<EOF
-xray-warp-sh v${SCRIPT_VERSION} — 233boy/Xray 的 Cloudflare WARP 解锁分流扩展
+    local topic="${1:-}"
+    case "$topic" in
+        "")
+            cat <<EOF
+xray-warp-sh v${SCRIPT_VERSION} — 给 233boy/Xray 加 Cloudflare WARP 解锁分流（自带上游脚本快照，可离线）
 
-用法: xray-warp <命令> [选项]
-
+安装 / 卸载
   install [--no-xray] [--no-restart] [--no-guard]
-                                       一键：安装 WARP + 自动修复全部适配（分流/WS心跳/菜单）+ 开启守护
-  warp-install                         只安装/修复 WARP 服务（不动 Xray）
-  repair [--quiet] [--dry-run] [--no-restart] [--force]
-                                       一键补回所有适配：wireproxy ipv4、warp-out 分流规则、WS 心跳、233boy 菜单 hook
-                                       （幂等：只在确有变化时写文件/重启；233boy 升级/改配置后跑它即可）
-  guard <enable|disable|status>        自动守护：systemd path 监听 xray 配置/脚本/wireproxy，变化后自动 repair
-  upgrade-sh [标签]                    就地升级 233boy/Xray 管理脚本到官方最新版（只换 /etc/xray/sh，不碰配置/核心/证书；完成后自动 repair）
-  update [core|sh|dat]                 通过 233boy 更新 xray 核心/脚本/geo 数据，完成后自动 repair
-  x <233boy 参数...>                   透传 233boy 管理脚本（如: xray-warp x status / xray-warp x log / xray-warp x url）
-  restart [all|xray|warp]              重启 Xray / WARP
-  patch [--no-restart]                 只给 /etc/xray/config.json 打 warp-out 出站与 Gemini 分流规则（已最新则跳过）
-  unpatch [--no-restart]               撤销 Xray 分流补丁
-  ws-heartbeat [秒]                    给 233boy 的 WS 入站加 wsSettings.heartbeatPeriod（默认 ${WARP_WS_HEARTBEAT}，适配 CF 橙云）
-  strategy <ipv4|ipv6|auto>            修改 WARP 解析策略（默认 ipv4，修复双栈导致 Gemini IP≠IP）
-  integrate | unintegrate              接入 / 撤销 233boy 管理菜单第 11 项「WARP 解锁分流」
-  status                               查看 WARP、Xray、WS 心跳、菜单接入、守护状态
-  verify                               端到端自检
-  uninstall [--purge] [--yes]          卸载：撤销 Xray 补丁 + 卸载 WARP 服务与配置
-  menu                                 交互菜单（直接运行 xray-warp 等同于此命令）
-  version | help
+        一键：装 WARP + Xray 分流 + WS 心跳 + 233boy 菜单接入 + 自动守护
+  uninstall [--purge] [--yes]
+        关闭守护 + 撤销 Xray 补丁 + 卸载 WARP（--purge 连 wireproxy/wgcf 一起删）
 
-环境变量: WARP_PORT=${SOCKS_PORT}  WARP_WS_HEARTBEAT=${WARP_WS_HEARTBEAT}  XRAY_CONF=${XRAY_CONF}  XRAY_CONF_DIR=${XRAY_CONF_DIR}  XRAY_BIN=${XRAY_BIN:-自动探测}  XRAY_SH_DIR=${XRAY_SH_DIR}
+233boy 升级后修复适配（重点）
+  repair [--quiet] [--dry-run] [--no-restart] [--force]
+        幂等补回：wireproxy ResolveStrategy=ipv4、warp-out 出站+Gemini 分流规则、
+        WS 入站 heartbeatPeriod+quic、233boy 菜单 hook、守护单元刷新
+  guard <enable|disable|status>
+        systemd path 守护：/etc/xray 与 /etc/cateacc-warp 变化后自动 repair
+
+233boy 管理脚本（上游可用就走上游，仓库没了走内置快照）
+  upgrade-sh [--upstream|--vendored] [标签]
+        安装/升级 /etc/xray/sh 的 233boy 管理脚本；只换脚本目录，不动配置/核心/证书
+  vendor <status|check>
+        查看/校验内置的两份上游快照（233boy-xray、cateacc-warp-unlock）
+  sync [--only all|233boy|cateacc] [--dest 目录] [--dry-run]
+        把上游最新版重新抓回仓库副本的 vendor/（维护者用）
+  update [core|sh|dat]     走 233boy 自身更新，随后自动 repair
+  x <233boy 参数...>       透传 233boy 命令（x status / x log / x url / x info ...）
+  restart [all|xray|warp]  重启服务
+
+WARP 与分流细项
+  warp-install                    只安装/修复 WARP 服务（本项目的改写版）
+  warp-upstream <子命令>          直通运行 CatEacc 原版 warp-unlock.sh（enable|status|uninstall）
+  patch | unpatch [--no-restart]  只加/只撤 Xray 分流补丁
+  ws-heartbeat [秒]               给 WS 入站加心跳与 quic 嗅探
+  strategy <ipv4|ipv6|auto>       修改 WARP 解析策略（默认 ipv4，修复 Gemini IP≠IP）
+  integrate | unintegrate         接入 / 撤销 233boy 主菜单第 11 项
+
+查看
+  status     WARP、Xray、WS 心跳、菜单、守护、快照一览
+  verify     端到端自检（出口 IPv4 稳定性、xray -test、命中日志）
+  menu       交互菜单
+  help <主题>  单条命令详解，主题: ${HELP_TOPICS}
 EOF
+            ;;
+        install)
+            cat <<EOF
+xray-warp install [--no-xray] [--no-restart] [--no-guard]
+  1) 装/复用 wireproxy（v1.1.x，旧版自动升级）与 wgcf，注册免费 WARP（已有 wgcf-profile.conf 不重复注册）
+  2) 生成 /etc/cateacc-warp/wireproxy.conf：SOCKS5 仅监听 127.0.0.1:WARP_PORT，并写入
+     [Resolve] ResolveStrategy = ipv4（修复双栈出口导致 Gemini「IP A ≠ IP B」）
+  3) 生成/启用 systemd 服务 cateacc-warp.service，等待端口与 warp=on 就绪
+  4) 调用 repair：补 Xray 分流规则、WS 心跳、菜单 hook
+  5) 默认开启 guard 自动守护（--no-guard 可跳过）
+  前提：已装 233boy/Xray（/etc/xray/config.json 存在）。若不存在会跳过 Xray 侧步骤并提示。
+EOF
+            ;;
+        repair)
+            cat <<EOF
+xray-warp repair [--quiet] [--dry-run] [--no-restart] [--force]
+  幂等修复项（只在真有差异时写文件/重启，避免 systemd path 抖动）：
+    - ${WARP_DIR}/wireproxy.conf 的 [Resolve] ResolveStrategy（默认 ipv4；conf 丢失则按 wgcf-profile 重新生成）
+    - cateacc-warp.service 单元缺失时重建
+    - ${XRAY_CONF} 的 warp-out 出站 + Gemini/Google 分流规则（geosite 不可用时自动降级）
+    - ${XRAY_CONF_DIR}/VLESS-WS-*.json 的 streamSettings.wsSettings.heartbeatPeriod=${WARP_WS_HEARTBEAT} 与 sniffing destOverride 含 quic
+    - ${XRAY_SH_DIR}/src/core.sh、help.sh 的菜单 hook（相当于 integrate）
+    - 若已启用 guard，顺带刷新 path 单元的监视文件列表
+  选项：--dry-run 只列将要改动；--no-restart 写完不重启；--force 即使一致也重写；--quiet 静默（守护服务用）
+  安全：写前备份 *.bak.时间戳；xray run -test 失败或重启后非 active 自动回滚
+EOF
+            ;;
+        guard)
+            cat <<EOF
+xray-warp guard <enable|disable|status>
+  生成 /etc/systemd/system/xray-warp-guard.path + .service：
+    PathModified 覆盖 ${XRAY_CONF}、${XRAY_CONF_DIR} 及其中每个 *.json、${XRAY_SH_DIR}/src、
+    ${WARP_DIR}/wireproxy.conf、${WARP_DIR}/wgcf-profile.conf
+  命中变化 → 自动执行 xray-warp repair --quiet（journalctl -u xray-warp-guard.service 看记录）
+  用途：xray up / xray fix / xray change / xray update sh / warp-unlock.sh enable 之后自动补回适配
+  自定义：ExecStart 里的路径取自 XRAY_WARP_BIN（默认 /usr/local/bin/xray-warp）
+EOF
+            ;;
+        upgrade-sh)
+            cat <<EOF
+xray-warp upgrade-sh [--upstream|--vendored] [标签 | --tag 标签]
+  --upstream（默认，失败自动回退快照）
+      取 233boy/Xray 最新 release 的 code.zip（也可指定 v1.37 之类的标签）
+  --vendored / --offline / --local
+      使用内置快照 vendor/233boy-xray（上游仓库消失或本机无外网时可用），版本见 vendor status
+  行为：只替换 ${XRAY_SH_DIR}（先备份为 ${XRAY_SH_DIR}.bak.时间戳），逐项 bash -n 校验，
+        再做运行校验（旧脚本可运行时要求新脚本也能跑 version），不通过自动回滚；
+        若 ${XRAY_MGR_BIN} 不存在会建立指向 xray.sh 的软链。
+        完全不碰 /etc/xray/config.json、/etc/xray/conf、/etc/xray/bin、systemd unit、Caddy、证书。
+  结束后自动执行 repair，重新注入 warp-out 分流、WS 心跳与菜单 hook。
+EOF
+            ;;
+        vendor)
+            cat <<EOF
+xray-warp vendor <status|check>
+  status  显示两份上游快照的位置与版本：
+            vendor/233boy-xray         （233boy/Xray release，GPL-3.0）
+            vendor/cateacc-warp-unlock （CatEacc warp-unlock.sh，MIT）
+  check   用同目录 SHA256SUMS 校验快照完整性，并显示当前已安装的 233boy 脚本版本
+  查找顺序：XRAY_WARP_VENDOR_DIR / XRAY_WARP_CATEACC_DIR → 脚本所在仓库的 vendor/
+EOF
+            ;;
+        sync)
+            cat <<EOF
+xray-warp sync [--only all|233boy|cateacc] [--dest 仓库目录] [--dry-run]
+  维护者命令：把上游最新内容重新抓回“仓库副本”的 vendor/ 目录，并刷新 VERSION 与 SHA256SUMS，
+  便于在 233boy/CatEacc 仍在维护时同步跟进；在 git 仓库内会顺带列出变更文件（不会自动提交）。
+  --dry-run 只比较哈希不写文件；--dest 指定仓库路径（默认从 XRAY_WARP_REPO_DIR、脚本目录、当前目录里找 vendor/）
+EOF
+            ;;
+        update)
+            cat <<EOF
+xray-warp update [core|sh|dat] [版本]
+  先执行 233boy 自身的 xray update（换核心 / 换脚本 / 换 geo 数据），随后自动 repair 补回适配。
+  update sh 会覆盖 ${XRAY_SH_DIR}，菜单 hook 由 repair 重新注入；update dat 后 repair 会把分流规则
+  升级到完整 geosite 级别（如果新 geosite.dat 含 google-gemini）。
+EOF
+            ;;
+        x)
+            printf '%s\n' "xray-warp x <233boy 参数...>：透传给 233boy 管理脚本（${XRAY_MGR_BIN}）。" \
+                "例如 xray-warp x status / x log / x url 名称 / x info 名称 / x bin version。"
+            ;;
+        restart)
+            printf '%s\n' "xray-warp restart [all|xray|warp]：重启 Xray（带 active 检查）与/或 cateacc-warp；warp 会等待端口就绪。"
+            ;;
+        patch | unpatch)
+            cat <<EOF
+xray-warp ${topic} [--no-restart]
+  patch   生成含 warp-out 出站与两条规则（QUIC 屏蔽 + Google/Gemini 走 warp-out）的配置，
+          写临时 .json 跑 xray run -test，按 geosite:google-gemini → geosite:google → 纯显式域名自动降级；
+          与现有配置语义一致时跳过写入。
+  unpatch 只移除本工具加的 warp-out 出站与带 domain:gemini.google.com 标记的 udp/443 规则。
+EOF
+            ;;
+        ws-heartbeat)
+            cat <<EOF
+xray-warp ws-heartbeat [秒，默认 ${WARP_WS_HEARTBEAT}]
+  只改含 ws 传输的入站文件：streamSettings.wsSettings.heartbeatPeriod=秒（Cloudflare 对空闲 WebSocket 约 100 秒断连，
+  Xray 入站侧 hub.go 会按该值发 ping 帧），并把 sniffing.destOverride 补上 quic。
+  逐个备份、语义比较跳过已合规文件、xray run -test 失败自动还原、成功后重启 xray。
+EOF
+            ;;
+        strategy)
+            printf '%s\n' "xray-warp strategy <ipv4|ipv6|auto>：改写 wireproxy.conf 的 [Resolve] ResolveStrategy 并重启 WARP。" \
+                "默认/推荐 ipv4：wireproxy v1.1.x 在双栈下 auto 会优先 IPv6，导致 Gemini 会话出现两个出口 IP 被判定异常流量。"
+            ;;
+        integrate | unintegrate)
+            cat <<EOF
+xray-warp ${topic}
+  integrate   向 ${XRAY_SH_DIR}/src/core.sh 注入 __xray_warp_cli 钩子、mainmenu 第 11 项「WARP 解锁分流」、
+              is_main_menu 的 11) 分支、main() 的 warp|w 分派，并给 help.sh 加帮助行 → 直接运行 xray 即可看到第 11 项。
+  unintegrate 精确移除以上注入（可还原为与上游逐字节一致）。
+  两者都先备份、bash -n 校验，失败即放弃；重复执行不会叠加。
+EOF
+            ;;
+        status | verify)
+            cat <<EOF
+xray-warp ${topic}
+  status  汇总：WARP 服务与出口家族、ResolveStrategy、Xray 补丁就位情况、所用 geosite 分类、
+          WS 心跳数量、菜单 hook、guard 状态、内置快照位置、xray core 与 233boy 脚本版本
+  verify  自检：连续 3 次 WARP 出口（应为同一 IPv4）、wireproxy.conf 关键行、ss 监听端口、
+          xray run -test、access.log 中 ">> warp-out" 记录，并给出仍失败时的排查顺序（含客户端 CF 优选 IP）
+EOF
+            ;;
+        warp-install)
+            printf '%s\n' "xray-warp warp-install：只做本项目改写版的 WARP 安装（wireproxy+wgcf+systemd+ResolveStrategy=ipv4），不动 Xray 配置。"
+            ;;
+        warp-upstream)
+            cat <<EOF
+xray-warp warp-upstream <enable|status|uninstall|-h>
+  直通运行内置的 CatEacc 原版 warp-unlock.sh（MIT），保持与上游用法一致，用于比对或临时救急。
+  注意：上游 enable 会重写 wireproxy.conf 且不写 [Resolve] ResolveStrategy，
+  执行完请跑 sudo xray-warp repair 补回 ipv4 与其他适配。
+EOF
+            ;;
+        uninstall)
+            printf '%s\n' "xray-warp uninstall [--purge] [--yes]：关闭并删除 guard 单元 → unpatch Xray 分流 → 停掉并删除 cateacc-warp 服务与 ${WARP_DIR}（--purge 连带删除 /usr/local/bin/wireproxy 与 wgcf）。"
+            ;;
+        env)
+            cat <<EOF
+可覆盖的环境变量：
+  WARP_DIR=${WARP_DIR}                     WP_BIN=${WP_BIN}
+  WGCF_BIN=${WGCF_BIN}                     WARP_SERVICE=${WARP_SERVICE}
+  WARP_PORT=${SOCKS_PORT}                      WARP_RESOLVE_STRATEGY=${WARP_RESOLVE_STRATEGY}
+  WARP_WS_HEARTBEAT=${WARP_WS_HEARTBEAT}                     WARP_FORCE_V4ONLY=${WARP_FORCE_V4ONLY}
+  XRAY_CONF=${XRAY_CONF}
+  XRAY_CONF_DIR=${XRAY_CONF_DIR}               XRAY_SH_DIR=${XRAY_SH_DIR}
+  XRAY_BIN（留空自动探测）            XRAY_MGR_BIN=${XRAY_MGR_BIN}
+  XRAY_WARP_BIN=${XRAY_WARP_BIN}
+  XRAY_WARP_VENDOR_DIR=${XRAY_WARP_VENDOR_DIR}
+  XRAY_WARP_CATEACC_DIR=${XRAY_WARP_CATEACC_DIR}
+  GUARD_PATH_UNIT / GUARD_SVC_UNIT / XRAY_WARP_REPO_DIR / ALLOW_NON_ROOT / SKIP_TEST
+EOF
+            ;;
+        files)
+            cat <<EOF
+本工具会写入/修改的文件：
+  ${XRAY_CONF}                       warp-out 出站 + 2 条规则（写前备份）
+  ${XRAY_CONF_DIR}/*.json     仅含 ws 入站的文件加 heartbeatPeriod / quic（写前备份）
+  ${WARP_DIR}/wireproxy.conf        WARP WireProxy 配置（含 [Resolve]）
+  ${WARP_SERVICE_FILE}
+  /etc/systemd/system/xray-warp-guard.{path,service}
+  ${XRAY_SH_DIR}/src/{core.sh,help.sh}  菜单 hook（写前备份）
+  ${XRAY_SH_DIR}                    仅 upgrade-sh 时替换（先整目录备份）
+只读使用：/etc/xray/bin/xray（-test / version）、/var/log/xray/access.log
+EOF
+            ;;
+        compat)
+            cat <<EOF
+兼容与独立性说明：
+  - 不依赖上游仓库在线：WARP 安装逻辑已在本脚本内实现（改编自 CatEacc warp-unlock.sh，MIT），
+    233boy 管理脚本另有内置快照 vendor/233boy-xray（GPL-3.0），upgrade-sh --vendored 即可离线安装。
+  - 仍可跟进上游：默认 upgrade-sh 取 233boy 最新 release；sync 可刷新仓库里的两份快照。
+  - 与上游脚本共存：xray up / xray fix / xray change / xray update sh 之后由 repair（或 guard 自动）补回适配，
+    不修改 233boy 的模板逻辑，也不接管它的日常命令（xray-warp x <参数> 可透传）。
+  - 许可证：项目整体 GPL-3.0（适配 GPL-3.0 的 233boy 脚本）；WARP 段源自 MIT 的 CatEacc 脚本，
+    原文见 LICENSE.MIT，逐文件对照见 NOTICE。
+EOF
+            ;;
+        menu)
+            printf '%s\n' "xray-warp menu：交互菜单（直接运行 xray-warp 即是），适合在 233boy 菜单第 11 项里使用。"
+            ;;
+        *)
+            die "没有该帮助主题: $topic（可用主题: ${HELP_TOPICS}；xray-warp help 看总览）"
+            ;;
+    esac
 }
 
 cmd_install_full() {
@@ -1467,7 +1971,7 @@ cmd_install_full() {
     warp_install_core
     if [ "$DO_XRAY_PATCH" = 1 ]; then
         if [ -f "$XRAY_CONF" ]; then
-            log "应用 Xray 侧适配（warp-out 分流规则 / WS 心跳 / 233boy 菜单 hook）..."
+            log "应用 Xray 侧适配（分流规则 / WS 心跳 / 233boy 菜单 hook）..."
             if [ "$DO_RESTART" = 1 ]; then cmd_repair; else cmd_repair --no-restart; fi
         else
             warn "未找到 $XRAY_CONF，跳过 Xray 侧适配（装好 233boy/Xray 后执行: sudo xray-warp repair）"
@@ -1480,6 +1984,11 @@ cmd_install_full() {
     fi
     echo
     ok "安装完成。WARP + Xray 分流 + WS 心跳 + 233boy 菜单已同步适配。"
+    if find_vendor_dir; then
+        log "内置上游快照: ${VENDOR_DIR}（$(vendor_version)）→ 上游失效时用 sudo xray-warp upgrade-sh --vendored"
+    else
+        warn "未找到内置 233boy 脚本快照（install.sh 会装到 ${XRAY_WARP_VENDOR_DIR}；也可直接在仓库目录里运行本脚本）"
+    fi
     log "接着在客户端用无痕窗口测试 Gemini；或运行 sudo xray-warp verify"
 }
 
@@ -1504,21 +2013,23 @@ cmd_menu() {
         printf ' %s--------- xray-warp-sh v%s (233boy/Xray 适配) ---------%s\n' "$C_C" "$SCRIPT_VERSION" "$C_R"
         echo "  1) 一键安装 WARP + 同步适配 Xray（分流/WS 心跳/菜单）+ 开启守护"
         echo "  2) 只安装/修复 WARP 服务"
-        echo "  3) 查看状态（WARP / Xray / WS 心跳 / 守护）"
+        echo "  3) 查看状态（WARP / Xray / WS 心跳 / 守护 / 快照）"
         echo "  4) 端到端自检"
-        echo "  5) 一键修复全部适配（repair，升级 233boy 或改配置后丢失适配时用）"
+        echo "  5) 一键修复全部适配（repair；233boy 升级或改配置后适配丢失时用）"
         echo "  6) 仅重新应用 Xray 分流补丁"
         echo "  7) 仅撤销 Xray 分流补丁"
-        echo "  8) 给 WS 入站加心跳（CF 橙云长连接适配，默认 30s）"
+        echo "  8) 给 WS 入站加心跳（CF 橙云长连接适配，默认 ${WARP_WS_HEARTBEAT}s）"
         echo "  9) 把 WARP 选项接入 233boy 管理菜单"
         echo " 10) 撤销 233boy 菜单接入"
         echo " 11) 切换 WARP 解析策略（默认 ipv4）"
         echo " 12) 开启自动守护（233boy 升级/改配置后自动 repair）"
         echo " 13) 关闭自动守护 / 查看守护状态"
-        echo " 14) 升级 233boy/Xray 管理脚本（保留服务端配置与核心，完成后自动 repair）"
-        echo " 15) 透传 233boy xray 命令（如 status / update core / update dat / log）"
-        echo " 16) 重启服务（xray / warp / 全部）"
-        echo " 17) 卸载（关闭守护 + 撤销 Xray 补丁 + 卸载 WARP）"
+        echo " 14) 升级/恢复 233boy 管理脚本（默认上游最新，失败自动用内置快照）"
+        echo " 15) 查看/校验内置上游快照（233boy + CatEacc warp-unlock）"
+        echo " 16) 透传 233boy xray 命令（status / update core / update dat / log ...）"
+        echo " 17) 重启服务（xray / warp / 全部）"
+        echo " 18) 直通运行上游 CatEacc warp-unlock.sh（enable/status/uninstall）"
+        echo " 19) 卸载（关闭守护 + 撤销 Xray 补丁 + 卸载 WARP）"
         echo "  0) 退出"
         read -rp " 请选择: " pick || return 0
         case "$pick" in
@@ -1535,10 +2046,12 @@ cmd_menu() {
             11) read -rp " 策略 [ipv4/ipv6/auto，默认 ipv4]: " s || true; cmd_strategy "${s:-ipv4}" ;;
             12) cmd_guard enable ;;
             13) cmd_guard status ;;
-            14) cmd_upgrade_sh ;;
-            15) read -rp " 输入 233boy xray 命令（如 status、update core、update dat）: " s || true; if [ -n "$s" ]; then cmd_xray_passthrough $s; fi ;;
-            16) read -rp " 重启 [all/xray/warp，默认 all]: " s || true; cmd_restart "${s:-all}" ;;
-            17) cmd_uninstall_full ;;
+            14) read -rp " 来源 [enter=上游优先 / v=内置快照]: " s || true; if [[ "$s" =~ ^[Vv]$ ]]; then cmd_upgrade_sh --vendored; else cmd_upgrade_sh; fi ;;
+            15) cmd_vendor status; cmd_vendor check ;;
+            16) read -rp " 输入 233boy xray 命令（如 status、update core、update dat）: " s || true; if [ -n "$s" ]; then cmd_xray_passthrough $s; fi ;;
+            17) read -rp " 重启 [all/xray/warp，默认 all]: " s || true; cmd_restart "${s:-all}" ;;
+            18) read -rp " 上游 warp-unlock.sh 子命令 [enable/status/uninstall，默认 status]: " s || true; cmd_warp_upstream "${s:-status}" ;;
+            19) cmd_uninstall_full ;;
             0 | "") return 0 ;;
             *) warn "无效选项: $pick" ;;
         esac
@@ -1550,6 +2063,10 @@ cmd_menu() {
 main() {
     local cmd="${1:-menu}"
     [ $# -gt 0 ] && shift
+    case "$cmd" in
+        x | xray | 233) : ;;
+        *) case "${1:-}" in -h | --help) cmd_help "$cmd"; return 0 ;; esac ;;
+    esac
     case "$cmd" in
         install | enable)
             while [ $# -gt 0 ]; do
@@ -1603,8 +2120,11 @@ main() {
             ;;
         menu) cmd_menu ;;
         version | -v | --version) echo "xray-warp-sh v${SCRIPT_VERSION}" ;;
-        help | -h | --help) cmd_help ;;
-        *) cmd_help; exit 2 ;;
+        help | -h | --help) cmd_help "${1:-}" ;;
+        sync | sync-upstream) cmd_sync "$@" ;;
+        vendor) cmd_vendor "${1:-status}" ;;
+        warp-upstream | upstream-warp) cmd_warp_upstream "$@" ;;
+        *) err "未知命令: $cmd"; log "查看帮助: xray-warp help 或 xray-warp help <命令>"; cmd_help; exit 2 ;;
     esac
 }
 

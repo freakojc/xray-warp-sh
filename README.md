@@ -1,11 +1,14 @@
 # xray-warp-sh
 
-给 [233boy/Xray](https://github.com/233boy/Xray) 一键脚本（多配置布局）加一个 **Cloudflare WARP 解锁分流** 的独立选项：一条命令装好 WARP（WireProxy 本机 SOCKS5 `127.0.0.1:40000`），把 Gemini / Google 相关流量在 Xray 服务端分流到 WARP 出口，并在你升级或使用 233boy 脚本改配置之后**自动把适配补回来**。WARP 安装部分合并自 [CatEacc/vps-xray-runbook](https://github.com/CatEacc/vps-xray-runbook) 的 `warp-unlock.sh`，并按实际调测结果做了适配和修复。
+给 [233boy/Xray](https://github.com/233boy/Xray) 一键脚本（多配置布局）加一个 **Cloudflare WARP 解锁分流** 的独立选项：一条命令装好 WARP（WireProxy 本机 SOCKS5 `127.0.0.1:40000`），把 Gemini / Google 相关流量在 Xray 服务端分流到 WARP 出口，并在你升级或使用 233boy 脚本改配置之后**自动把适配补回来**。WARP 安装逻辑基于 [CatEacc/vps-xray-runbook](https://github.com/CatEacc/vps-xray-runbook) 的 `warp-unlock.sh` 改写，并按实际调测结果做了修复。**两份上游脚本（233boy/Xray v1.37、CatEacc warp-unlock.sh）都已原样纳入本仓库 `vendor/` 并随安装落到本机**：上游仓库消失或断网时仍可离线安装/恢复；上游还在维护时可以 `sync` 跟进，`upgrade-sh` 默认仍拉上游最新 release。
 
 > 本项目不是 233boy/Xray 的完整分支，而是在其脚本与配置结构上做 WARP 适配的附加工具：**不卸载、不重装 233boy，不动服务端配置、核心二进制、Caddy 与证书。**
 
 ## 特性
 
+- **自带上游快照，离线可用**：`vendor/233boy-xray/`（233boy/Xray v1.37 release 原样，GPL-3.0）和 `vendor/cateacc-warp-unlock/`（CatEacc `warp-unlock.sh` 原样，MIT）随仓库维护，带 `VERSION` 与 `SHA256SUMS`；`install.sh` 会复制到 `/usr/local/share/xray-warp-sh/vendor/`。`upgrade-sh` 默认取上游最新，**失败自动回退内置快照**，`--vendored` 可强制离线安装/恢复，`vendor check` 校验完整性。
+- **仍可跟进上游**：`sync` 把 233boy/CatEacc 最新版重新抓回仓库副本的 `vendor/` 并刷新校验和（`--dry-run` 只比较）。`warp-upstream <enable|status|uninstall>` 可直通运行 CatEacc 原版脚本。
+- **详细帮助**：`xray-warp help` 看总览，`xray-warp help <命令>` 看单条详解（主题含 env / files / compat），任意命令加 `--help` 等价。
 - **一键安装**：自动装 `wireproxy`（最新 v1.1.x，旧版自动升级）+ `wgcf`，注册免费 WARP，生成 systemd 服务 `cateacc-warp.service`，复用同名服务与 `/etc/cateacc-warp` 目录（可接管已有安装）。
 - **修复 Gemini「异常流量 IP A ≠ IP B」**：`wireproxy.conf` 默认写入 `[Resolve] ResolveStrategy = ipv4`，锁死 WARP 出口为单一 IPv4（原理见下方调测结论）。
 - **一键修复 `repair`**：幂等补回全部适配——wireproxy 解析策略、Xray 的 `warp-out` 出站与分流规则、WS 入站心跳/嗅探、233boy 菜单 hook、守护单元刷新；只在确有变化时写文件与重启；`--dry-run` 只看不改。
@@ -40,7 +43,8 @@ sudo xray-warp verify
 sudo xray up                 # 用 233boy 升级核心；已开 guard 会自动 repair
 sudo xray-warp repair        # 没开 guard、或刚用 xray fix/change 改过配置时，手动补回适配
 sudo xray-warp upgrade-sh    # 想把 233boy 管理脚本升到官方最新（只换脚本，不动服务端）
-sudo xray-warp status        # 看 WARP / 分流 / WS 心跳 / 菜单接入 / 守护状态
+sudo xray-warp status        # 看 WARP / 分流 / WS 心跳 / 菜单接入 / 守护 / 快照状态
+sudo xray-warp help          # 总览帮助；sudo xray-warp help repair 看单条详解
 ```
 
 客户端用**无痕窗口**打开 `https://gemini.google.com` 登录测试；同一会话不要在两个不同节点之间来回切。
@@ -53,7 +57,11 @@ sudo xray-warp status        # 看 WARP / 分流 / WS 心跳 / 菜单接入 / �
 | `xray-warp install [--no-xray] [--no-restart] [--no-guard]` | 一键安装：WARP + 全部适配 + 重启 + 开启自动守护 |
 | `xray-warp repair [--quiet] [--dry-run] [--no-restart] [--force]` | 幂等修复全部适配（升级 233boy 或改配置后丢失适配时用） |
 | `xray-warp guard <enable\|disable\|status>` | systemd path 自动守护：文件变化后自动 `repair` |
-| `xray-warp upgrade-sh [标签]` | 就地升级 233boy 管理脚本（只换 `/etc/xray/sh`，失败自动回滚，随后自动 repair） |
+| `xray-warp upgrade-sh [--upstream\|--vendored] [标签]` | 安装/升级 233boy 管理脚本：默认拉上游最新，**失败自动回退内置快照**；`--vendored` 强制离线快照；只换 `/etc/xray/sh`，失败自动回滚，随后自动 repair |
+| `xray-warp vendor <status\|check>` | 查看/校验内置两份上游快照（版本、提交、SHA256） |
+| `xray-warp sync [--only all\|233boy\|cateacc] [--dest 目录] [--dry-run]` | 维护者：把上游最新重新抓回仓库副本的 `vendor/`，刷新 VERSION 与 SHA256SUMS |
+| `xray-warp warp-upstream <enable\|status\|uninstall>` | 直通运行内置的 CatEacc 原版 `warp-unlock.sh`（跑完 enable 记得 `repair`） |
+| `xray-warp help [主题]` / `<命令> --help` | 详细帮助（主题：install repair guard upgrade-sh vendor sync update x restart patch unpatch ws-heartbeat strategy integrate unintegrate status verify uninstall warp-install warp-upstream env files compat） |
 | `xray-warp update [core\|sh\|dat]` | 通过 233boy 自身更新核心/脚本/geo 数据，完成后自动 repair |
 | `xray-warp x <233boy 参数...>` | 透传 233boy 管理脚本（如 `xray-warp x status`、`x log`、`x url`） |
 | `xray-warp restart [all\|xray\|warp]` | 重启服务 |
@@ -68,6 +76,23 @@ sudo xray-warp status        # 看 WARP / 分流 / WS 心跳 / 菜单接入 / �
 | `xray-warp uninstall [--purge] [--yes]` | 关闭守护 + 撤销 Xray 补丁 + 卸载 WARP 服务与配置 |
 
 可用环境变量：`WARP_PORT`（40000）、`WARP_DIR`、`WP_BIN`、`WGCF_BIN`、`WARP_SERVICE`、`WARP_RESOLVE_STRATEGY`、`WARP_WS_HEARTBEAT`（30）、`XRAY_CONF`、`XRAY_CONF_DIR`、`XRAY_BIN`、`XRAY_SH_DIR`、`XRAY_MGR_BIN`、`XRAY_WARP_BIN`、`GUARD_PATH_UNIT`、`GUARD_SVC_UNIT`。
+
+## 自带上游快照：不依赖上游仓库，也能跟进上游
+
+```
+vendor/
+├── 233boy-xray/           # 233boy/Xray v1.37 release code.zip 原样（GPL-3.0，含 LICENSE/README/VERSION/SHA256SUMS）
+└── cateacc-warp-unlock/   # CatEacc/vps-xray-runbook 的 warp-unlock.sh 原样（MIT，含 LICENSE/VERSION/SHA256SUMS）
+```
+
+- `install.sh` 会把两份快照复制到 `/usr/local/share/xray-warp-sh/vendor/`；`xray-warp` 依次在
+  `$XRAY_WARP_VENDOR_DIR` / `$XRAY_WARP_CATEACC_DIR`、脚本旁的 `vendor/` 里查找。
+- **上游还在**：`sudo xray-warp upgrade-sh` 取 233boy 最新 release → 校验 → 替换 `/etc/xray/sh` → 自动 `repair` 注入适配；
+  `xray-warp sync`（在仓库目录里运行）把 233boy 最新 release 与 CatEacc 最新 `warp-unlock.sh` 抓回 `vendor/` 并刷新 `SHA256SUMS`、`VERSION`。
+- **上游没了 / 断网**：`sudo xray-warp upgrade-sh --vendored` 用内置快照安装/恢复 233boy 管理脚本（`/etc/xray/sh` 缺失也能装），
+  随后自动 `repair`；WARP 的安装与修复逻辑本来就在 `xray-warp.sh` 内（不需网络取脚本，只有下载 wireproxy/wgcf 二进制需要网）。
+- **应急直通**：`xray-warp warp-upstream status|enable|uninstall` 直接执行内置的 CatEacc 原版脚本；其 `enable` 会把 `wireproxy.conf` 重写回双栈且没有 `[Resolve]`，执行后请 `sudo xray-warp repair`。
+- **独立运行**：装好本工具后，233boy 管理脚本的日常操作（`xray info/url/add/change/restart...`）全部本地完成；`xray-warp` 的 `repair/guard/patch/ws-heartbeat/status/verify` 也不访问任何上游仓库（除下载二进制/核心外）。
 
 ## 它对你的 Xray 配置做了什么
 
@@ -130,11 +155,15 @@ sudo xray-warp status        # 看 WARP / 分流 / WS 心跳 / 菜单接入 / �
 
 ```
 xray-warp-sh/
-├── xray-warp.sh    # 单文件 CLI：WARP 安装/策略/状态/卸载 + Xray 分流补丁 + WS 心跳 + repair/guard + 菜单接入与脚本升级
-├── install.sh      # 安装到 /usr/local/bin/xray-warp
-├── LICENSE         # GNU GPL v3 全文
-├── LICENSE.MIT     # CatEacc MIT 许可原文
-├── NOTICE          # 来源与逐文件许可对照
+├── xray-warp.sh                     # 单文件 CLI：WARP 安装/策略/状态/卸载 + Xray 分流补丁 + WS 心跳 + repair/guard
+│                                    #   + 菜单接入 + upgrade-sh（上游/内置快照）+ vendor/sync + help
+├── install.sh                       # 安装 xray-warp 与 vendor 快照到 /usr/local/{bin,share}
+├── vendor/
+│   ├── 233boy-xray/                 # 233boy/Xray v1.37 原样快照（GPL-3.0）
+│   └── cateacc-warp-unlock/         # CatEacc warp-unlock.sh 原样快照（MIT）
+├── LICENSE                          # GNU GPL v3 全文
+├── LICENSE.MIT                      # CatEacc MIT 许可原文
+├── NOTICE                           # 来源与逐文件许可对照
 └── README.md
 ```
 
@@ -142,5 +171,6 @@ xray-warp-sh/
 
 - 本项目整体按 **GNU GPL v3.0** 发布（见 [LICENSE](LICENSE)）。这是因为适配对象 [233boy/Xray](https://github.com/233boy/Xray) 为 GPL-3.0，且 `integrate` 会向该 GPL 程序注入 hook。
 - `xray-warp.sh` 的 WARP 安装部分改编自 [CatEacc/vps-xray-runbook](https://github.com/CatEacc/vps-xray-runbook) 的 `warp-unlock.sh`（**MIT License, Copyright (c) 2026 CatEacc**，原文见 [LICENSE.MIT](LICENSE.MIT)）。MIT 与 GPLv3 兼容，该部分随本项目整体按 GPL-3.0 分发，同时保留其 MIT 版权声明，亦可单独按 MIT 使用。
-- 其余部分（Xray 分流补丁、`repair`/`guard` 自动修复、IPv4 解析策略修复、WS 心跳、脚本升级、自检、CLI、菜单集成）为本项目原创，按 GPL-3.0 分发。
+- `vendor/233boy-xray/` 是 233boy/Xray v1.37 的原样快照（**GPL-3.0**，保留其 LICENSE 与 README）；`vendor/cateacc-warp-unlock/` 是 CatEacc `warp-unlock.sh` 原样快照（**MIT, Copyright (c) 2026 CatEacc**，保留其 LICENSE）。
+- 其余部分（Xray 分流补丁、`repair`/`guard` 自动修复、IPv4 解析策略修复、WS 心跳、快照安装/校验/同步、自检、CLI/help、菜单集成）为本项目原创，按 GPL-3.0 分发。
 - 逐文件许可对照见 [NOTICE](NOTICE)。
