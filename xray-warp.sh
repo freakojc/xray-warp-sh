@@ -29,7 +29,7 @@
 # =============================================================================
 set -uo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 
 # ---------- 可覆盖的默认值 ----------
 WARP_DIR="${WARP_DIR:-/etc/cateacc-warp}"                 # 与上游 warp-unlock.sh 一致，便于接管旧安装
@@ -41,16 +41,24 @@ SOCKS_PORT="${WARP_PORT:-40000}"
 WARP_TAG="${WARP_TAG:-warp-out}"
 WARP_RESOLVE_STRATEGY="${WARP_RESOLVE_STRATEGY:-ipv4}"    # ipv4 | ipv6 | auto
 WARP_FORCE_V4ONLY="${WARP_FORCE_V4ONLY:-0}"               # 1 = 连隧道地址也去掉 IPv6
+WARP_WS_HEARTBEAT="${WARP_WS_HEARTBEAT:-30}"              # WS 入站 heartbeatPeriod（秒）
 
 XRAY_CONF="${XRAY_CONF:-/etc/xray/config.json}"
 XRAY_CONF_DIR="${XRAY_CONF_DIR:-/etc/xray/conf}"
 XRAY_BIN="${XRAY_BIN:-}"
 XRAY_SH_DIR="${XRAY_SH_DIR:-/etc/xray/sh}"
+XRAY_MGR_BIN="${XRAY_MGR_BIN:-/usr/local/bin/xray}"
+XRAY_WARP_BIN="${XRAY_WARP_BIN:-/usr/local/bin/xray-warp}"
 
 DO_RESTART=1
 DO_XRAY_PATCH=1
+DO_GUARD=1
 PURGE=0
 ASSUME_YES=0
+QUIET=0
+FORCE_REWRITE=0
+GUARD_PATH_UNIT="${GUARD_PATH_UNIT:-/etc/systemd/system/xray-warp-guard.path}"
+GUARD_SVC_UNIT="${GUARD_SVC_UNIT:-/etc/systemd/system/xray-warp-guard.service}"
 
 # ---------- 输出 ----------
 if [ -t 1 ]; then
@@ -472,7 +480,46 @@ restart_xray_checked() {
     return 0
 }
 
-# 应用 Xray 补丁：备份 -> 生成 ->（geosite 自动降级）-> xray -test -> 写入 -> 重启（可回滚）
+# 语义比较两个 JSON 文件是否等价（忽略格式/空白）
+# 说明：不用进程替换 + diff，避免某些环境（MSYS/并发）下子进程输出未落盘造成偶发误判
+json_same() {
+    [ -f "$1" ] && [ -f "$2" ] || return 1
+    local a b
+    a=$(jq -S -c . "$1" 2>/dev/null) || return 1
+    b=$(jq -S -c . "$2" 2>/dev/null) || return 1
+    [ "$a" = "$b" ]
+}
+
+# 生成打好补丁的配置到 $1（必须是 .json 结尾的路径），按 geosite 可用性自动选级别。
+# 成功返回 0 且 PATCH_LEVEL=0/1/2；失败返回 1 且 XRAY_TEST_ERR 为最后一次 xray -test 输出。
+xray_build_patched() {
+    local outfile="$1"
+    local level domains out
+    PATCH_LEVEL=""
+    XRAY_TEST_ERR=""
+    for level in 0 1 2; do
+        domains=$(xray_domains_json "$level") || return 1
+        if ! xray_patch_jq "$domains" > "$outfile" 2>/dev/null; then
+            XRAY_TEST_ERR="jq 处理配置失败（请检查 $XRAY_CONF 是否为合法 JSON）"
+            return 1
+        fi
+        if out=$("$XRAY_BIN" run -test -config "$outfile" -confdir "$XRAY_CONF_DIR" 2>&1); then
+            PATCH_LEVEL="$level"
+            return 0
+        fi
+        XRAY_TEST_ERR="$out"
+        if printf '%s' "$out" | grep -qE 'illegal domain rule|geosite'; then
+            if [ "$level" -lt 2 ]; then
+                [ "$QUIET" = 1 ] || warn "当前 geosite.dat 不可用该 geosite 分类（level ${level}），自动降级规则重试..."
+                continue
+            fi
+        fi
+        return 1
+    done
+    return 1
+}
+
+# 应用 Xray 补丁：生成 ->（geosite 自动降级）-> xray -test -> 与现有配置比较（相同则跳过）-> 备份写入 -> 重启（可回滚）
 cmd_xray_patch() {
     need_root
     need_cmd jq
@@ -480,42 +527,34 @@ cmd_xray_patch() {
     detect_xray_bin || die "没找到 Xray core 二进制（/etc/xray/bin/xray）。可用 XRAY_BIN=/path/to/xray 指定"
     [ -d "$XRAY_CONF_DIR" ] || warn "confdir $XRAY_CONF_DIR 不存在，仅用主配置校验"
 
-    local bak="${XRAY_CONF}.bak.$(date +%Y%m%d-%H%M%S)"
-    if [ -e "$bak" ]; then bak="${bak}.$$"; fi
-    cp -a "$XRAY_CONF" "$bak" || die "备份失败"
     # Xray 按扩展名识别配置格式：临时文件必须以 .json 结尾
     local tmpdir tmp
     tmpdir=$(mktemp -d) || die "mktemp 失败"
     tmp="${tmpdir}/config.json"
-    local level chosen="" domains out
-    for level in 0 1 2; do
-        domains=$(xray_domains_json "$level") || { rm -rf "$tmpdir"; die "生成域名列表失败"; }
-        if ! xray_patch_jq "$domains" > "$tmp" 2>/dev/null; then
-            rm -rf "$tmpdir"; die "jq 处理配置失败（请检查 $XRAY_CONF 是否为合法 JSON）"
-        fi
-        if out=$("$XRAY_BIN" run -test -config "$tmp" -confdir "$XRAY_CONF_DIR" 2>&1); then
-            chosen="$level"; break
-        fi
-        if printf '%s' "$out" | grep -qE 'illegal domain rule|geosite'; then
-            if [ "$level" -lt 2 ]; then
-                warn "当前 geosite.dat 不可用该 geosite 分类（level ${level}），自动降级规则重试..."
-                continue
-            fi
-        fi
+    if ! xray_build_patched "$tmp"; then
+        err "Xray 配置校验未通过，未改动原配置"
+        [ -n "${XRAY_TEST_ERR:-}" ] && printf '%s\n' "$XRAY_TEST_ERR" | tail -n 6 >&2
         rm -rf "$tmpdir"
-        err "Xray 配置校验未通过，未改动原配置（备份: $bak）"
-        printf '%s\n' "$out" | tail -n 6 >&2
         exit 1
-    done
-    [ -n "$chosen" ] || { rm -rf "$tmpdir"; die "所有规则组合都未通过 Xray 校验"; }
-    if [ "$chosen" -ge 2 ]; then
-        warn "已降级为仅显式域名（未使用 geosite:google-gemini / geosite:google）。可执行 xray update dat 更新 geosite 后重跑本命令"
-    elif [ "$chosen" -eq 1 ]; then
-        warn "geosite:google-gemini 不可用，已降级为 geosite:google + 显式域名"
+    fi
+    local level="$PATCH_LEVEL"
+
+    if [ "$FORCE_REWRITE" != 1 ] && json_same "$XRAY_CONF" "$tmp"; then
+        rm -rf "$tmpdir"
+        ok "Xray 分流补丁已是最新（规则级别 ${level}），无需改动"
+        return 0
     fi
 
+    local bak="${XRAY_CONF}.bak.$(date +%Y%m%d-%H%M%S)"
+    if [ -e "$bak" ]; then bak="${bak}.$$"; fi
+    cp -a "$XRAY_CONF" "$bak" || { rm -rf "$tmpdir"; die "备份失败"; }
     cat "$tmp" > "$XRAY_CONF"; rm -rf "$tmpdir"      # 保留原文件权限与 inode
-    ok "已写入 $XRAY_CONF（备份: $bak；规则级别: ${chosen}）"
+    if [ "$level" -ge 2 ]; then
+        warn "已降级为仅显式域名（未使用 geosite:google-gemini / geosite:google）。可执行 xray update dat 更新 geosite 后重跑本命令"
+    elif [ "$level" -eq 1 ]; then
+        warn "geosite:google-gemini 不可用，已降级为 geosite:google + 显式域名"
+    fi
+    ok "已写入 $XRAY_CONF（备份: $bak；规则级别: ${level}）"
     xray_summary
 
     if [ "$DO_RESTART" = 1 ]; then
@@ -565,24 +604,20 @@ cmd_xray_unpatch() {
     fi
 }
 
-# 给经 Cloudflare 橙云的 WS 入站加 WebSocket 心跳（默认 30s），并补齐嗅探 quic
-cmd_ws_heartbeat() {
-    local secs="${1:-30}"
-    need_root
-    need_cmd jq
-    [[ "$secs" =~ ^[0-9]+$ ]] && [ "$secs" -ge 1 ] || die "用法: xray-warp ws-heartbeat [秒数，默认 30]"
-    detect_xray_bin || die "没找到 Xray core 二进制（可用 XRAY_BIN=/path/to/xray 指定）"
-    [ -d "$XRAY_CONF_DIR" ] || die "找不到 $XRAY_CONF_DIR"
-    local tmpdir; tmpdir=$(mktemp -d) || die "mktemp 失败"
-    local f base newf changed=0 n=0 fail=0 ws_n
+# 把 WS 心跳/嗅探写入入站文件（不校验不重启）。
+# $1=秒数 $2=备份/临时目录。
+# 返回 0=有文件被修改；1=无变化；2=处理失败（已修改的文件由调用方用 ws_restore 恢复）
+ws_apply() {
+    local secs="$1" bdir="$2" f base newf changed=0 ws_n
+    WS_CHANGED=0
+    mkdir -p "$bdir" || return 2
     for f in "$XRAY_CONF_DIR"/*.json; do
         [ -f "$f" ] || continue
         # 只处理含 WS 入站的文件，避免重排无关文件
         ws_n=$(jq '[(.inbounds // [])[] | select((.streamSettings.network // "") == "ws")] | length' "$f" 2>/dev/null || echo 0)
         [ "${ws_n:-0}" -gt 0 ] || continue
-        n=$((n + 1))
         base=$(basename "$f")
-        newf="${tmpdir}/${base}"
+        newf="${bdir}/${base}"
         if ! jq --argjson hb "$secs" '
               .inbounds |= map(
                 if ((.streamSettings.network // "") == "ws") then
@@ -590,32 +625,78 @@ cmd_ws_heartbeat() {
                   | .sniffing = ((.sniffing // {}) + {enabled: true, destOverride: ((((.sniffing // {}).destOverride // ["http", "tls"]) + ["quic"]) | unique)})
                 else . end)
             ' "$f" > "$newf" 2>/dev/null; then
-            fail=1; break
+            return 2
         fi
-        if ! cmp -s "$f" "$newf"; then
-            cp -a "$f" "${tmpdir}/${base}.orig"
-            cp -a "$f" "${f}.bak.$(date +%Y%m%d-%H%M%S)"
-            cat "$newf" > "$f"
-            changed=1
-            log "已更新: $f（已备份为 .bak.时间戳）"
-        fi
+        # 语义比较：已经满足（心跳存在、嗅探含 quic）则不动文件，避免触发守护循环
+        if json_same "$f" "$newf"; then continue; fi
+        cp -a "$f" "${bdir}/${base}.orig" || return 2
+        cp -a "$f" "${f}.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+        if ! cat "$newf" > "$f"; then return 2; fi
+        changed=1
+        [ "$QUIET" = 1 ] || log "已更新: $f（已备份为 .bak.时间戳）"
     done
-    if [ "$fail" = 1 ] || [ "$n" = 0 ]; then
-        # 恢复已改文件
-        for f in "$XRAY_CONF_DIR"/*.json; do
-            base=$(basename "$f"); [ -f "${tmpdir}/${base}.orig" ] && cat "${tmpdir}/${base}.orig" > "$f"
-        done
-        rm -rf "$tmpdir"
+    WS_CHANGED="$changed"
+    if [ "$changed" = 1 ]; then return 0; fi
+    return 1
+}
+
+ws_restore() { # $1=ws_apply 使用的目录
+    local f base
+    [ -d "$1" ] || return 0
+    for f in "$XRAY_CONF_DIR"/*.json; do
+        base=$(basename "$f")
+        if [ -f "$1/${base}.orig" ]; then cat "$1/${base}.orig" > "$f"; fi
+    done
+}
+
+# 只读检查：是否还有 WS 入站缺 heartbeatPeriod 或嗅探缺 quic（不改文件）。
+# 返回 0=需要修复；1=已满足；2=没有 WS 入站
+ws_needs_fix() {
+    local f base tmpf ws_n need=0 total=0
+    local td; td=$(mktemp -d) || return 2
+    for f in "$XRAY_CONF_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        ws_n=$(jq '[(.inbounds // [])[] | select((.streamSettings.network // "") == "ws")] | length' "$f" 2>/dev/null || echo 0)
+        [ "${ws_n:-0}" -gt 0 ] || continue
+        total=$((total + 1))
+        base=$(basename "$f")
+        tmpf="${td}/${base}"
+        jq --argjson hb "$WARP_WS_HEARTBEAT" '
+              .inbounds |= map(
+                if ((.streamSettings.network // "") == "ws") then
+                  .streamSettings.wsSettings = ((.streamSettings.wsSettings // {}) + {heartbeatPeriod: $hb})
+                  | .sniffing = ((.sniffing // {}) + {enabled: true, destOverride: ((((.sniffing // {}).destOverride // ["http", "tls"]) + ["quic"]) | unique)})
+                else . end)
+            ' "$f" > "$tmpf" 2>/dev/null || { rm -rf "$td"; return 2; }
+        if ! json_same "$f" "$tmpf"; then need=1; break; fi
+    done
+    rm -rf "$td"
+    if [ "$total" = 0 ]; then return 2; fi
+    if [ "$need" = 1 ]; then return 0; fi
+    return 1
+}
+
+# 给经 Cloudflare 橙云的 WS 入站加 WebSocket 心跳（默认 30s），并补齐嗅探 quic
+cmd_ws_heartbeat() {
+    local secs="${1:-$WARP_WS_HEARTBEAT}"
+    need_root
+    need_cmd jq
+    [[ "$secs" =~ ^[0-9]+$ ]] && [ "$secs" -ge 1 ] || die "用法: xray-warp ws-heartbeat [秒数，默认 ${WARP_WS_HEARTBEAT}]"
+    detect_xray_bin || die "没找到 Xray core 二进制（可用 XRAY_BIN=/path/to/xray 指定）"
+    [ -d "$XRAY_CONF_DIR" ] || die "找不到 $XRAY_CONF_DIR"
+    local tmpdir; tmpdir=$(mktemp -d) || die "mktemp 失败"
+    local rc=0
+    ws_apply "$secs" "$tmpdir" || rc=$?
+    if [ "$rc" = 2 ]; then
+        ws_restore "$tmpdir"; rm -rf "$tmpdir"
         die "处理 $XRAY_CONF_DIR 下的入站配置失败，已恢复"
     fi
-    if [ "$changed" = 0 ]; then
+    if [ "$rc" = 1 ]; then
         rm -rf "$tmpdir"; ok "没有需要修改的 WS 入站（已含心跳/嗅探或没有 WS 入站）"; return 0
     fi
     if ! "$XRAY_BIN" run -test -config "$XRAY_CONF" -confdir "$XRAY_CONF_DIR" >/dev/null 2>&1; then
-        for f in "$XRAY_CONF_DIR"/*.json; do
-            base=$(basename "$f"); [ -f "${tmpdir}/${base}.orig" ] && cat "${tmpdir}/${base}.orig" > "$f"
-        done
-        rm -rf "$tmpdir"; die "修改后配置校验失败，已恢复原入站配置"
+        ws_restore "$tmpdir"; rm -rf "$tmpdir"
+        die "修改后配置校验失败，已恢复原入站配置"
     fi
     rm -rf "$tmpdir"
     ok "已为 WS 入站设置 heartbeatPeriod=${secs}s 并补齐嗅探 quic"
@@ -808,8 +889,450 @@ cmd_integrate() { need_root; _warp_integrate_py integrate; }
 cmd_unintegrate() { need_root; _warp_integrate_py unintegrate; }
 
 # =============================================================================
+# 第三部分之二：自动修复 / 自动守护 / 升级 233boy 脚本（v1.1.0 新增）
+#   233boy 的 `xray fix / change / ...` 会用模板重写入站文件（丢失 heartbeatPeriod、
+#   destOverride 的 quic）；`xray fix-config.json` 会重写 config.json（丢失 warp-out）；
+#   `xray update sh` 会覆盖 /etc/xray/sh（丢失菜单 hook）。这些操作都不会动服务端核心/证书。
+#   repair 幂等地把上述适配补回来；guard 用 systemd path 单元在文件变化后自动执行 repair。
+# =============================================================================
+
+# 确保 wireproxy.conf 的解析策略为 $1；返回 0=有改动，1=无变化，2=失败
+strategy_ensure() {
+    local strategy="$1" conf="${WARP_DIR}/wireproxy.conf" cur tmp
+    case "$strategy" in ipv4 | ipv6 | auto) ;; *) return 2 ;; esac
+    [ -f "$conf" ] || return 1
+    cur=$(sed -n 's/^[[:space:]]*ResolveStrategy[[:space:]]*=[[:space:]]*//p' "$conf" | head -n 1 | tr -d '[:space:]')
+    if [ "$cur" = "$strategy" ]; then return 1; fi
+    tmp=$(mktemp) || return 2
+    awk -v s="$strategy" '
+        BEGIN { inres = 0; done = 0 }
+        /^\[/ {
+            if (inres && !done) { print "ResolveStrategy = " s; done = 1 }
+            inres = ($0 ~ /^\[Resolve\][[:space:]]*$/)
+        }
+        inres && /^[[:space:]]*ResolveStrategy[[:space:]]*=/ { print "ResolveStrategy = " s; done = 1; next }
+        { print }
+        END { if (inres && !done) print "ResolveStrategy = " s }
+    ' "$conf" > "$tmp" || { rm -f "$tmp"; return 2; }
+    if ! grep -q '^\[Resolve\]' "$tmp"; then
+        printf '\n[Resolve]\nResolveStrategy = %s\n' "$strategy" >> "$tmp"
+    fi
+    cp -a "$conf" "${conf}.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+    if ! cat "$tmp" > "$conf"; then rm -f "$tmp"; return 2; fi
+    rm -f "$tmp"
+    return 0
+}
+
+guard_render() { # $1=输出 path 文件 $2=输出 service 文件
+    local -a paths=()
+    local f p
+    [ -f "$XRAY_CONF" ] && paths+=("$XRAY_CONF")
+    [ -d "$XRAY_CONF_DIR" ] && paths+=("$XRAY_CONF_DIR")
+    if [ -d "$XRAY_CONF_DIR" ]; then
+        for f in "$XRAY_CONF_DIR"/*.json; do [ -f "$f" ] && paths+=("$f"); done
+    fi
+    [ -d "$XRAY_SH_DIR/src" ] && paths+=("$XRAY_SH_DIR/src")
+    [ -f "$WARP_DIR/wireproxy.conf" ] && paths+=("$WARP_DIR/wireproxy.conf")
+    [ -f "$WARP_DIR/wgcf-profile.conf" ] && paths+=("$WARP_DIR/wgcf-profile.conf")
+    {
+        echo "# 由 xray-warp-sh 生成；${XRAY_CONF_DIR} 下新增的入站文件由目录变更触发 repair 后再自动纳入监视"
+        echo "[Unit]"
+        echo "Description=xray-warp-sh guard: watch 233boy Xray files and re-apply WARP/WS/menu adaptations"
+        echo
+        echo "[Path]"
+        for p in "${paths[@]}"; do echo "PathModified=$p"; done
+        echo "Unit=xray-warp-guard.service"
+        echo
+        echo "[Install]"
+        echo "WantedBy=multi-user.target"
+    } > "$1"
+    cat > "$2" <<EOF
+[Unit]
+Description=xray-warp-sh guard: repair WARP/Xray adaptations after 233boy updates
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=$XRAY_WARP_BIN repair --quiet
+TimeoutStartSec=180
+Nice=10
+EOF
+}
+
+# 幂等写入/刷新守护单元；返回 0=有改动，1=无改动，2=失败
+guard_sync_units() {
+    local td rc=1
+    td=$(mktemp -d) || return 2
+    guard_render "$td/path" "$td/svc" || { rm -rf "$td"; return 2; }
+    if ! cmp -s "$td/path" "$GUARD_PATH_UNIT" 2>/dev/null || ! cmp -s "$td/svc" "$GUARD_SVC_UNIT" 2>/dev/null; then
+        if cp "$td/path" "$GUARD_PATH_UNIT" && cp "$td/svc" "$GUARD_SVC_UNIT"; then rc=0; fi
+    fi
+    rm -rf "$td"
+    return "$rc"
+}
+
+cmd_guard() {
+    local act="${1:-status}"
+    case "$act" in
+        enable)
+            need_root
+            need_cmd systemctl
+            [ -f "$XRAY_CONF" ] || die "找不到 $XRAY_CONF，尚未安装 233boy/Xray"
+            [ -x "$XRAY_WARP_BIN" ] || warn "未找到 $XRAY_WARP_BIN；守护服务会执行它，请先用 install.sh 安装"
+            guard_sync_units
+            systemctl daemon-reload || die "systemctl daemon-reload 失败"
+            systemctl enable xray-warp-guard.path >/dev/null 2>&1 || true
+            systemctl restart xray-warp-guard.path || die "启用 xray-warp-guard.path 失败"
+            sleep 1
+            if systemctl is-active --quiet xray-warp-guard.path; then
+                ok "自动守护已开启：${XRAY_CONF}、${XRAY_CONF_DIR}/*.json、${XRAY_SH_DIR}/src、${WARP_DIR}/wireproxy.conf 变化后自动执行 xray-warp repair"
+            else
+                warn "xray-warp-guard.path 未处于 active，请查看: systemctl status xray-warp-guard.path --no-pager"
+            fi
+            ;;
+        disable)
+            need_root
+            systemctl disable --now xray-warp-guard.path 2>/dev/null || true
+            systemctl stop xray-warp-guard.service 2>/dev/null || true
+            rm -f "$GUARD_PATH_UNIT" "$GUARD_SVC_UNIT"
+            systemctl daemon-reload 2>/dev/null || true
+            ok "自动守护已关闭并移除 xray-warp-guard.{path,service}"
+            ;;
+        status | *)
+            if command -v systemctl >/dev/null 2>&1 && systemctl cat xray-warp-guard.path >/dev/null 2>&1; then
+                if systemctl is-active --quiet xray-warp-guard.path; then ok "xray-warp-guard.path: active"; else warn "xray-warp-guard.path: 未激活（sudo xray-warp guard enable）"; fi
+                journalctl -u xray-warp-guard.service -n 6 --no-pager 2>/dev/null | sed 's/^/  /' || true
+            else
+                log "自动守护未启用 → sudo xray-warp guard enable"
+            fi
+            ;;
+    esac
+}
+
+# 一键修复所有适配（幂等、只在确有变化时写文件/重启）：
+#   WARP ResolveStrategy=ipv4、Xray 的 warp-out 出站+Gemini/Google 分流规则、
+#   WS 入站的 heartbeatPeriod+嗅探 quic、233boy 菜单 hook、守护单元刷新
+cmd_repair() {
+    local dry=0 no_restart=0 arg
+    while [ $# -gt 0 ]; do
+        arg="$1"
+        case "$arg" in
+            --quiet | -q) QUIET=1 ;;
+            --dry-run) dry=1 ;;
+            --no-restart) no_restart=1 ;;
+            --force) FORCE_REWRITE=1 ;;
+            *) die "未知选项: $arg（repair 支持 --quiet --dry-run --no-restart --force）" ;;
+        esac
+        shift
+    done
+    need_root
+    need_cmd jq
+    [ -f "$XRAY_CONF" ] || die "找不到 $XRAY_CONF（本工具适配 233boy/Xray 默认布局）"
+    detect_xray_bin || die "没找到 Xray core 二进制（可用 XRAY_BIN=/path/to/xray 指定）"
+    local tmpdir; tmpdir=$(mktemp -d) || die "mktemp 失败"
+    local warp_changed=0 xray_changed=0 patch_failed=0 menu_changed=0 guard_changed=0 rc
+    local -a notes=()
+
+    # ---- 1) WARP: wireproxy 解析策略应为 ipv4（双栈默认优先 v6 会导致 Gemini IP≠IP） ----
+    local conf="${WARP_DIR}/wireproxy.conf"
+    local cur_strategy=""
+    [ -f "$conf" ] && cur_strategy=$(sed -n 's/^[[:space:]]*ResolveStrategy[[:space:]]*=[[:space:]]*//p' "$conf" | head -n 1 | tr -d '[:space:]')
+    if [ "$dry" = 1 ]; then
+        if [ ! -f "$conf" ] && [ -f "${WARP_DIR}/wgcf-profile.conf" ]; then
+            notes+=("[dry-run] 将重新生成 ${conf}（[Resolve] ResolveStrategy = ${WARP_RESOLVE_STRATEGY}）")
+        elif [ -f "$conf" ] && [ "$cur_strategy" != "$WARP_RESOLVE_STRATEGY" ]; then
+            notes+=("[dry-run] 将把 wireproxy.conf 的 ResolveStrategy 从 '${cur_strategy:-<空>}' 改为 ${WARP_RESOLVE_STRATEGY}")
+        fi
+    else
+        if [ ! -f "$conf" ] && [ -f "${WARP_DIR}/wgcf-profile.conf" ]; then
+            if gen_wireproxy_conf; then warp_changed=1; notes+=("已生成 ${conf}（ResolveStrategy = ${WARP_RESOLVE_STRATEGY}）"); fi
+        elif [ -f "$conf" ]; then
+            rc=0; strategy_ensure "$WARP_RESOLVE_STRATEGY" || rc=$?
+            if [ "$rc" = 2 ]; then rm -rf "$tmpdir"; die "更新 wireproxy.conf 解析策略失败"; fi
+            if [ "$rc" = 0 ]; then warp_changed=1; notes+=("wireproxy.conf: ResolveStrategy 已修正为 ${WARP_RESOLVE_STRATEGY}"); fi
+        fi
+        if [ -x "$WP_BIN" ] && [ -f "$conf" ] && [ ! -f "$WARP_SERVICE_FILE" ] && command -v systemctl >/dev/null 2>&1; then
+            write_warp_service
+            systemctl enable "$WARP_SERVICE" >/dev/null 2>&1 || true
+            warp_changed=1
+            notes+=("已重建 WARP systemd 服务 ${WARP_SERVICE}")
+        fi
+    fi
+
+    # ---- 2) Xray 主配置：warp-out 出站 + Gemini/Google 分流规则 ----
+    # 未安装 WARP 时不要打分流补丁：那会把 Google 流量指向不存在的 127.0.0.1:40000
+    local warp_present=0
+    if [ -f "$conf" ] || [ -f "${WARP_DIR}/wgcf-profile.conf" ] || [ -f "$WARP_SERVICE_FILE" ]; then warp_present=1; fi
+    local patched="${tmpdir}/patched.json"
+    if [ "$warp_present" != 1 ]; then
+        [ "$QUIET" = 1 ] || warn "未检测到 WARP 安装（${WARP_DIR}），跳过 Xray 分流补丁；只打分流补丁可用: xray-warp patch"
+    elif xray_build_patched "$patched"; then
+        if [ "$FORCE_REWRITE" = 1 ] || ! json_same "$XRAY_CONF" "$patched"; then
+            if [ "$dry" = 1 ]; then
+                notes+=("[dry-run] 将补回 ${XRAY_CONF} 的 warp-out 出站/分流规则（规则级别 ${PATCH_LEVEL}）")
+            else
+                cp -a "$XRAY_CONF" "${tmpdir}/config.orig" || { rm -rf "$tmpdir"; die "备份主配置失败"; }
+                cp -a "$XRAY_CONF" "${XRAY_CONF}.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+                if ! cat "$patched" > "$XRAY_CONF"; then
+                    cat "${tmpdir}/config.orig" > "$XRAY_CONF"
+                    rm -rf "$tmpdir"; die "写入 ${XRAY_CONF} 失败，已还原"
+                fi
+                xray_changed=1
+                notes+=("${XRAY_CONF}: 已补回 warp-out 出站/分流规则（规则级别 ${PATCH_LEVEL}）")
+            fi
+        fi
+    else
+        patch_failed=1
+        warn "Xray 分流补丁生成失败（geosite 降级后仍未通过校验）：$(printf '%s' "${XRAY_TEST_ERR:-}" | tail -n 1)"
+    fi
+
+    # ---- 3) WS 入站心跳（233boy fix/change 重写配置后会丢） ----
+    if [ "$dry" = 1 ]; then
+        rc=0; ws_needs_fix || rc=$?
+        if [ "$rc" = 0 ]; then notes+=("[dry-run] 将给 WS 入站补 heartbeatPeriod=${WARP_WS_HEARTBEAT} 与嗅探 quic"); fi
+    else
+        rc=0; ws_apply "$WARP_WS_HEARTBEAT" "${tmpdir}/ws" || rc=$?
+        if [ "$rc" = 2 ]; then
+            ws_restore "${tmpdir}/ws"
+            if [ -f "${tmpdir}/config.orig" ]; then cat "${tmpdir}/config.orig" > "$XRAY_CONF"; fi
+            rm -rf "$tmpdir"; die "处理 WS 入站配置失败，已恢复本次修改"
+        fi
+        if [ "$rc" = 0 ]; then
+            xray_changed=1
+            notes+=("WS 入站: 已补回 heartbeatPeriod=${WARP_WS_HEARTBEAT} 与嗅探 quic")
+        fi
+    fi
+
+    # ---- 4) 233boy 管理脚本：重新注入 WARP 菜单 hook（update sh 覆盖脚本后丢失） ----
+    if [ -f "${XRAY_SH_DIR}/src/core.sh" ]; then
+        if ! grep -q '# >>> xray-warp-sh hook >>>' "${XRAY_SH_DIR}/src/core.sh" 2>/dev/null; then
+            if [ "$dry" = 1 ]; then
+                notes+=("[dry-run] 将重新注入 233boy 菜单 hook（integrate）")
+            else
+                local iout
+                iout=$(_warp_integrate_py integrate 2>&1 || true)
+                if grep -q '# >>> xray-warp-sh hook >>>' "${XRAY_SH_DIR}/src/core.sh" 2>/dev/null; then
+                    menu_changed=1; notes+=("233boy 菜单: 已重新注入 hook（WARP 解锁分流第 11 项 / xray warp）")
+                else
+                    warn "233boy 菜单注入失败: $(printf '%s' "$iout" | tail -n 1)"
+                fi
+            fi
+        fi
+    fi
+
+    if [ "$dry" = 1 ]; then
+        rm -rf "$tmpdir"
+        if [ "${#notes[@]}" = 0 ]; then ok "[dry-run] 没有需要修复的项目，一切已是最新"; else log "[dry-run] 将执行以下修复（未做任何修改）:"; for n in "${notes[@]}"; do log "  - $n"; done; fi
+        return 0
+    fi
+
+    # ---- 5) 统一校验；失败回滚全部 Xray 侧改动 ----
+    if [ "$xray_changed" = 1 ]; then
+        if ! "$XRAY_BIN" run -test -config "$XRAY_CONF" -confdir "$XRAY_CONF_DIR" >/dev/null 2>&1; then
+            err "修复后的 Xray 配置未通过校验，回滚本次改动"
+            if [ -f "${tmpdir}/config.orig" ]; then cat "${tmpdir}/config.orig" > "$XRAY_CONF"; fi
+            ws_restore "${tmpdir}/ws"
+            rm -rf "$tmpdir"
+            exit 1
+        fi
+    fi
+
+    # ---- 6) 按需重启 ----
+    if [ "$no_restart" = 1 ]; then
+        if [ "$xray_changed" = 1 ] || [ "$warp_changed" = 1 ]; then
+            notes+=("（已指定 --no-restart，稍后手动重启 xray / ${WARP_SERVICE}）")
+        fi
+    else
+        if [ "$xray_changed" = 1 ]; then
+            if ! restart_xray_checked; then
+                err "xray 重启失败，回滚本次改动..."
+                if [ -f "${tmpdir}/config.orig" ]; then cat "${tmpdir}/config.orig" > "$XRAY_CONF"; fi
+                ws_restore "${tmpdir}/ws"
+                systemctl restart xray 2>/dev/null || true
+                rm -rf "$tmpdir"
+                exit 1
+            fi
+        fi
+        if [ "$warp_changed" = 1 ] && command -v systemctl >/dev/null 2>&1 && systemctl cat "$WARP_SERVICE" >/dev/null 2>&1; then
+            systemctl restart "$WARP_SERVICE" || warn "WARP 重启失败，请查看 journalctl -u ${WARP_SERVICE} -n 30 --no-pager"
+            wait_warp_port || warn "WARP 重启后未监听 127.0.0.1:${SOCKS_PORT}"
+            WARP_TRACE=""; wait_warp_trace || true
+            print_warp_summary
+        fi
+    fi
+    rm -rf "$tmpdir"
+
+    # ---- 7) 守护单元刷新（新增入站文件后把新文件纳入监视） ----
+    if [ -f "$GUARD_PATH_UNIT" ] && command -v systemctl >/dev/null 2>&1; then
+        rc=0; guard_sync_units || rc=$?
+        if [ "$rc" = 0 ]; then
+            systemctl daemon-reload 2>/dev/null || true
+            systemctl try-restart xray-warp-guard.path 2>/dev/null || true
+            guard_changed=1
+        fi
+    fi
+
+    if [ "${#notes[@]}" = 0 ]; then
+        [ "$QUIET" = 1 ] || ok "没有需要修复的项目，一切已是最新"
+    else
+        for n in "${notes[@]}"; do log "repair: $n"; done
+        [ "$QUIET" = 1 ] || ok "repair 完成（Xray 改动=${xray_changed}，WARP 改动=${warp_changed}，菜单改动=${menu_changed}，守护刷新=${guard_changed}）"
+    fi
+    [ "$patch_failed" = 0 ] || return 1
+    return 0
+}
+
+# 就地升级 233boy/Xray 管理脚本：只替换 /etc/xray/sh（脚本目录），不碰
+#   /etc/xray/config.json、/etc/xray/conf、/etc/xray/bin、systemd unit、Caddy、证书
+cmd_upgrade_sh() {
+    need_root
+    need_cmd curl
+    [ -d "$XRAY_SH_DIR" ] || die "找不到 233boy 脚本目录 $XRAY_SH_DIR（请先安装 233boy/Xray）"
+    local tag=""
+    if [ "${1:-}" = "--tag" ]; then tag="${2:-}"; elif [ $# -gt 0 ] && [[ "$1" != -* ]]; then tag="$1"; fi
+    if [ -z "$tag" ]; then
+        tag=$(github_latest_tag "https://api.github.com/repos/233boy/Xray/releases/latest" || true)
+    fi
+    [ -n "$tag" ] || die "获取 233boy/Xray 最新版本失败；可手动指定: xray-warp upgrade-sh v1.37"
+    local tmp; tmp=$(mktemp -d) || die "mktemp 失败"
+    local url="https://github.com/233boy/Xray/releases/download/${tag}/code.zip"
+    log "下载 233boy/Xray 管理脚本 ${tag} ..."
+    if ! curl -fsSL --connect-timeout 10 --max-time 120 -o "$tmp/code.zip" "$url"; then
+        rm -rf "$tmp"; die "下载失败: $url"
+    fi
+    mkdir -p "$tmp/extract"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -qo "$tmp/code.zip" -d "$tmp/extract" || { rm -rf "$tmp"; die "解压 code.zip 失败"; }
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+            "$tmp/code.zip" "$tmp/extract" || { rm -rf "$tmp"; die "解压 code.zip 失败"; }
+    else
+        rm -rf "$tmp"; die "缺少 unzip（或 python3）"
+    fi
+    local root="$tmp/extract"
+    if [ ! -f "$root/src/core.sh" ]; then
+        local cand
+        cand=$(find "$root" -maxdepth 3 -path '*/src/core.sh' -print -quit 2>/dev/null || true)
+        if [ -n "$cand" ]; then root=$(dirname "$(dirname "$cand")"); fi
+    fi
+    [ -f "$root/src/core.sh" ] && [ -f "$root/src/init.sh" ] || { rm -rf "$tmp"; die "code.zip 结构不符合预期（找不到 src/core.sh）"; }
+    local f
+    for f in "$root"/*.sh "$root"/src/*.sh; do
+        [ -f "$f" ] || continue
+        bash -n "$f" || { rm -rf "$tmp"; die "新脚本语法校验失败: $f"; }
+    done
+    local bak="${XRAY_SH_DIR}.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -a "$XRAY_SH_DIR" "$bak" || { rm -rf "$tmp"; die "备份 ${XRAY_SH_DIR} 失败"; }
+    # 基线：旧脚本在当前环境能否正常运行 version（若旧脚本本身跑不起来，就不拿运行校验卡新脚本）
+    local base_ok=1
+    "$XRAY_SH_DIR/xray.sh" version >/dev/null 2>&1 || base_ok=0
+    # 只替换脚本目录内容；服务端配置、核心、证书、Caddy、systemd unit 一律不动
+    rm -rf "$XRAY_SH_DIR/src"
+    local rel
+    ( cd "$root" && find . -type f -print ) | while IFS= read -r rel; do
+        rel="${rel#./}"
+        mkdir -p "$XRAY_SH_DIR/$(dirname "$rel")"
+        cp -a "$root/$rel" "$XRAY_SH_DIR/$rel" || exit 1
+    done
+    chmod +x "$XRAY_SH_DIR/xray.sh" "$XRAY_SH_DIR/install.sh" 2>/dev/null || true
+    if [ ! -e "$XRAY_MGR_BIN" ] && [ ! -L "$XRAY_MGR_BIN" ]; then
+        mkdir -p "$(dirname "$XRAY_MGR_BIN")" 2>/dev/null || true
+        ln -sf "$XRAY_SH_DIR/xray.sh" "$XRAY_MGR_BIN"
+    fi
+    local okv=1
+    if ! bash -n "$XRAY_SH_DIR/xray.sh" || ! bash -n "$XRAY_SH_DIR/src/core.sh"; then okv=0; fi
+    if [ "$okv" = 1 ] && [ "$base_ok" = 1 ] && ! "$XRAY_SH_DIR/xray.sh" version >/dev/null 2>&1; then okv=0; fi
+    if [ "$okv" != 1 ]; then
+        rm -rf "$XRAY_SH_DIR"; cp -a "$bak" "$XRAY_SH_DIR"
+        rm -rf "$tmp"
+        die "新脚本未通过运行校验，已回滚 ${XRAY_SH_DIR}（备份保留: $bak）"
+    fi
+    rm -rf "$tmp"
+    ok "233boy/Xray 管理脚本已升级到 ${tag}（旧脚本备份: $bak）"
+    log "配置/核心/Caddy/证书均未改动；正在重新注入 xray-warp 适配..."
+    QUIET=0
+    cmd_repair
+}
+
+# 透传 233boy 管理脚本命令（如: xray-warp x status / xray-warp x update core / xray-warp x log）
+cmd_xray_passthrough() {
+    if [ -x "$XRAY_MGR_BIN" ]; then exec "$XRAY_MGR_BIN" "$@"; fi
+    if [ -x "${XRAY_SH_DIR}/xray.sh" ]; then exec "${XRAY_SH_DIR}/xray.sh" "$@"; fi
+    die "未找到 233boy 管理脚本 $XRAY_MGR_BIN"
+}
+
+# 通过 233boy 自身更新 core/sh/dat，然后自动 repair 补回适配（融合管理入口）
+cmd_update() {
+    need_root
+    local what="${1:-core}"
+    [ $# -gt 0 ] && shift
+    [ -x "$XRAY_MGR_BIN" ] || die "未找到 233boy 管理脚本 $XRAY_MGR_BIN"
+    "$XRAY_MGR_BIN" update "$what" "$@" || die "xray update ${what} 失败"
+    sleep 2
+    log "更新完成，自动执行 repair 补回 xray-warp 适配..."
+    QUIET=0
+    cmd_repair
+}
+
+cmd_restart() {
+    need_root
+    local what="${1:-all}"
+    case "$what" in
+        xray)
+            restart_xray_checked || die "xray 重启失败"
+            ;;
+        warp)
+            systemctl restart "$WARP_SERVICE" || die "WARP 重启失败"
+            wait_warp_port || die "WARP 重启后未监听 127.0.0.1:${SOCKS_PORT}"
+            ok "WARP 已重启"
+            ;;
+        all)
+            restart_xray_checked || die "xray 重启失败"
+            systemctl restart "$WARP_SERVICE" || die "WARP 重启失败"
+            wait_warp_port || die "WARP 重启后未监听 127.0.0.1:${SOCKS_PORT}"
+            ok "WARP 已重启"
+            ;;
+        *) die "用法: xray-warp restart [all|xray|warp]" ;;
+    esac
+}
+
+# =============================================================================
 # 第四部分：状态 / 自检 / 菜单 / 入口
 # =============================================================================
+
+ws_heartbeat_report() {
+    local f cnt bad total=0 bad_total=0
+    [ -d "$XRAY_CONF_DIR" ] || return 0
+    for f in "$XRAY_CONF_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        cnt=$(jq '[ (.inbounds // [])[] | select((.streamSettings.network // "") == "ws") ] | length' "$f" 2>/dev/null || echo 0)
+        [ "${cnt:-0}" -gt 0 ] || continue
+        bad=$(jq '[ (.inbounds // [])[] | select((.streamSettings.network // "") == "ws") | select((.streamSettings.wsSettings.heartbeatPeriod // 0) == 0) ] | length' "$f" 2>/dev/null || echo 0)
+        total=$((total + cnt)); bad_total=$((bad_total + ${bad:-0}))
+    done
+    if [ "$total" -gt 0 ]; then
+        if [ "$bad_total" -gt 0 ]; then
+            warn "WS 入站心跳: 共 ${total} 个 WS 入站，其中 ${bad_total} 个缺 heartbeatPeriod（233boy fix/change 重写配置后会丢）→ sudo xray-warp repair"
+        else
+            ok "WS 入站心跳: 共 ${total} 个 WS 入站，均已设置 heartbeatPeriod"
+        fi
+    else
+        log "WS 入站心跳: 没有 WS 入站"
+    fi
+}
+
+guard_report() {
+    if command -v systemctl >/dev/null 2>&1 && systemctl cat xray-warp-guard.path >/dev/null 2>&1; then
+        if systemctl is-active --quiet xray-warp-guard.path; then
+            ok "自动守护 guard: active（233boy 升级/改配置后自动 repair）"
+        else
+            warn "自动守护 guard: 已安装但未激活 → sudo xray-warp guard enable"
+        fi
+    else
+        log "自动守护 guard: 未启用 → sudo xray-warp guard enable"
+    fi
+}
+
 cmd_status() {
     echo
     log "${C_C}==== Cloudflare WARP ====${C_R}"
@@ -824,26 +1347,34 @@ cmd_status() {
     log "${C_C}==== Xray（233boy 布局）====${C_R}"
     if [ -f "$XRAY_CONF" ]; then
         log "主配置: $XRAY_CONF"
+        if detect_xray_bin >/dev/null 2>&1; then
+            log "xray core: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
+        fi
+        if [ -f "$XRAY_SH_DIR/xray.sh" ]; then
+            log "233boy 脚本: $(sed -n 's/^is_sh_ver=//p' "$XRAY_SH_DIR/xray.sh" | head -n 1)"
+        fi
         local n_out n_rule
         n_out=$(jq --arg t "$WARP_TAG" '[.outbounds[]? | select(.tag == $t)] | length' "$XRAY_CONF" 2>/dev/null || echo 0)
         n_rule=$(jq --arg t "$WARP_TAG" '[.routing.rules[]? | select(.outboundTag == $t)] | length' "$XRAY_CONF" 2>/dev/null || echo 0)
         if [ "${n_out:-0}" -ge 1 ] && [ "${n_rule:-0}" -ge 1 ]; then
             ok "分流补丁已就位: 出站 ${WARP_TAG} ×${n_out}，路由规则 ×${n_rule}"
         else
-            warn "尚未应用分流补丁（出站×${n_out:-0}，规则×${n_rule:-0}）→ 执行: sudo xray-warp patch"
+            warn "尚未应用分流补丁（出站×${n_out:-0}，规则×${n_rule:-0}）→ 执行: sudo xray-warp repair"
         fi
         jq -r '[.routing.rules[]? | select(.outboundTag == "'"$WARP_TAG"'") | .domain[]? | select(startswith("geosite:"))] | unique | join(", ")' "$XRAY_CONF" 2>/dev/null \
             | sed 's/^/   使用的 geosite 分类: /' | grep -v '分类: $' || true
     else
         warn "未找到 $XRAY_CONF"
     fi
+    [ -d "$XRAY_CONF_DIR" ] && ws_heartbeat_report
     if [ -d "$XRAY_SH_DIR/src" ]; then
         if grep -q '# >>> xray-warp-sh hook >>>' "$XRAY_SH_DIR/src/core.sh" 2>/dev/null; then
             ok "233boy 菜单接入: 已接入（主菜单第 11 项「WARP 解锁分流」 / 命令: xray warp）"
         else
-            log "233boy 菜单接入: 未接入 → 执行: sudo xray-warp integrate"
+            warn "233boy 菜单接入: 未接入 → 执行: sudo xray-warp integrate（或 sudo xray-warp repair）"
         fi
     fi
+    guard_report
 }
 
 cmd_verify() {
@@ -866,17 +1397,22 @@ cmd_verify() {
     echo
     log "${C_C}==== 3) Xray 配置与分流 ====${C_R}"
     if detect_xray_bin; then
-        log "core: $XRAY_BIN"
-        if "$XRAY_BIN" run -test -config "$XRAY_CONF" -confdir "$XRAY_CONF_DIR" >/tmp/xray-warp-test.$$ 2>&1; then
+        log "core: $XRAY_BIN ($("$XRAY_BIN" version 2>/dev/null | head -n 1))"
+        if "$XRAY_BIN" run -test -config "$XRAY_CONF" -confdir "$XRAY_CONF_DIR" >"/tmp/xray-warp-test.$$" 2>&1; then
             ok "xray -test: Configuration OK."
         else
-            warn "xray -test 未通过:"; tail -n 5 /tmp/xray-warp-test.$$ | sed 's/^/  /'
+            warn "xray -test 未通过:"; tail -n 5 "/tmp/xray-warp-test.$$" | sed 's/^/  /'
         fi
-        rm -f /tmp/xray-warp-test.$$
+        rm -f "/tmp/xray-warp-test.$$"
     else
         warn "没找到 Xray core 二进制"
     fi
     xray_summary 2>/dev/null | sed 's/^/  /'
+
+    echo
+    log "${C_C}==== 3.5) WS 心跳 / 自动守护 ====${C_R}"
+    ws_heartbeat_report
+    guard_report
 
     echo
     log "${C_C}==== 4) 最近命中 ${WARP_TAG} 的访问（需已有访问记录）====${C_R}"
@@ -890,7 +1426,8 @@ cmd_verify() {
     log "若出口唯一 IPv4、规则命中 ${WARP_TAG} 仍无法访问 Gemini："
     log "  1) 换一个客户端里连接 Cloudflare 的优选 IP（调测中 WS 最终就是这样跑通的）"
     log "  2) 无痕窗口重新登录，且同一会话不要混用多个节点"
-    log "  3) WS 经橙云可执行: sudo xray-warp ws-heartbeat 30"
+    log "  3) WS 经橙云可执行: sudo xray-warp ws-heartbeat ${WARP_WS_HEARTBEAT}"
+    log "  4) 升级过 233boy 之后先 sudo xray-warp repair（或开启 guard 自动修复）"
 }
 
 cmd_help() {
@@ -899,21 +1436,29 @@ xray-warp-sh v${SCRIPT_VERSION} — 233boy/Xray 的 Cloudflare WARP 解锁分流
 
 用法: xray-warp <命令> [选项]
 
-  install [--no-xray] [--no-restart]   一键安装：WARP(SOCKS5 127.0.0.1:${SOCKS_PORT}) + 打 Xray 分流补丁并重启
+  install [--no-xray] [--no-restart] [--no-guard]
+                                       一键：安装 WARP + 自动修复全部适配（分流/WS心跳/菜单）+ 开启守护
   warp-install                         只安装/修复 WARP 服务（不动 Xray）
-  patch [--no-restart]                 只给 /etc/xray/config.json 打 warp-out 出站与 Gemini 分流规则
+  repair [--quiet] [--dry-run] [--no-restart] [--force]
+                                       一键补回所有适配：wireproxy ipv4、warp-out 分流规则、WS 心跳、233boy 菜单 hook
+                                       （幂等：只在确有变化时写文件/重启；233boy 升级/改配置后跑它即可）
+  guard <enable|disable|status>        自动守护：systemd path 监听 xray 配置/脚本/wireproxy，变化后自动 repair
+  upgrade-sh [标签]                    就地升级 233boy/Xray 管理脚本到官方最新版（只换 /etc/xray/sh，不碰配置/核心/证书；完成后自动 repair）
+  update [core|sh|dat]                 通过 233boy 更新 xray 核心/脚本/geo 数据，完成后自动 repair
+  x <233boy 参数...>                   透传 233boy 管理脚本（如: xray-warp x status / xray-warp x log / xray-warp x url）
+  restart [all|xray|warp]              重启 Xray / WARP
+  patch [--no-restart]                 只给 /etc/xray/config.json 打 warp-out 出站与 Gemini 分流规则（已最新则跳过）
   unpatch [--no-restart]               撤销 Xray 分流补丁
-  ws-heartbeat [秒]                    给 233boy 的 WS 入站加 wsSettings.heartbeatPeriod（默认 30，适配 CF 橙云）
+  ws-heartbeat [秒]                    给 233boy 的 WS 入站加 wsSettings.heartbeatPeriod（默认 ${WARP_WS_HEARTBEAT}，适配 CF 橙云）
   strategy <ipv4|ipv6|auto>            修改 WARP 解析策略（默认 ipv4，修复双栈导致 Gemini IP≠IP）
-  integrate                            把「WARP 解锁分流」接入 233boy 管理菜单（第 11 项）并支持 xray warp
-  unintegrate                          撤销菜单接入
-  status                               查看 WARP 与 Xray 分流状态
-  verify                               端到端自检（出口家族、服务、xray -test、日志）
+  integrate | unintegrate              接入 / 撤销 233boy 管理菜单第 11 项「WARP 解锁分流」
+  status                               查看 WARP、Xray、WS 心跳、菜单接入、守护状态
+  verify                               端到端自检
   uninstall [--purge] [--yes]          卸载：撤销 Xray 补丁 + 卸载 WARP 服务与配置
   menu                                 交互菜单（直接运行 xray-warp 等同于此命令）
   version | help
 
-环境变量: WARP_PORT=${SOCKS_PORT}  XRAY_CONF=${XRAY_CONF}  XRAY_CONF_DIR=${XRAY_CONF_DIR}  XRAY_BIN=${XRAY_BIN:-自动探测}  XRAY_SH_DIR=${XRAY_SH_DIR}
+环境变量: WARP_PORT=${SOCKS_PORT}  WARP_WS_HEARTBEAT=${WARP_WS_HEARTBEAT}  XRAY_CONF=${XRAY_CONF}  XRAY_CONF_DIR=${XRAY_CONF_DIR}  XRAY_BIN=${XRAY_BIN:-自动探测}  XRAY_SH_DIR=${XRAY_SH_DIR}
 EOF
 }
 
@@ -921,12 +1466,20 @@ cmd_install_full() {
     need_root
     warp_install_core
     if [ "$DO_XRAY_PATCH" = 1 ]; then
-        cmd_xray_patch
+        if [ -f "$XRAY_CONF" ]; then
+            log "应用 Xray 侧适配（warp-out 分流规则 / WS 心跳 / 233boy 菜单 hook）..."
+            if [ "$DO_RESTART" = 1 ]; then cmd_repair; else cmd_repair --no-restart; fi
+        else
+            warn "未找到 $XRAY_CONF，跳过 Xray 侧适配（装好 233boy/Xray 后执行: sudo xray-warp repair）"
+        fi
     else
-        log "已指定 --no-xray，跳过 Xray 分流补丁（稍后可执行: sudo xray-warp patch）"
+        log "已指定 --no-xray，跳过 Xray 侧适配（稍后可执行: sudo xray-warp repair）"
+    fi
+    if [ "$DO_GUARD" = 1 ] && [ -f "$XRAY_CONF" ]; then
+        cmd_guard enable
     fi
     echo
-    ok "安装完成。建议执行: sudo xray-warp integrate   （把 WARP 加入 233boy 主菜单）"
+    ok "安装完成。WARP + Xray 分流 + WS 心跳 + 233boy 菜单已同步适配。"
     log "接着在客户端用无痕窗口测试 Gemini；或运行 sudo xray-warp verify"
 }
 
@@ -934,9 +1487,10 @@ cmd_uninstall_full() {
     need_root
     if [ "$ASSUME_YES" != 1 ]; then
         local ans=""
-        read -rp " 将撤销 Xray 分流补丁并卸载 WARP 服务，确认? [y/N] " ans || true
+        read -rp " 将关闭守护、撤销 Xray 分流补丁并卸载 WARP 服务，确认? [y/N] " ans || true
         [[ "$ans" =~ ^[Yy]$ ]] || { log "已取消"; return 0; }
     fi
+    cmd_guard disable 2>/dev/null || true
     if [ -f "$XRAY_CONF" ]; then
         cmd_xray_unpatch || warn "撤销 Xray 补丁失败，继续卸载 WARP"
     fi
@@ -948,17 +1502,23 @@ cmd_menu() {
     while :; do
         echo
         printf ' %s--------- xray-warp-sh v%s (233boy/Xray 适配) ---------%s\n' "$C_C" "$SCRIPT_VERSION" "$C_R"
-        echo "  1) 一键安装 WARP 并接入 Xray 分流（推荐）"
+        echo "  1) 一键安装 WARP + 同步适配 Xray（分流/WS 心跳/菜单）+ 开启守护"
         echo "  2) 只安装/修复 WARP 服务"
-        echo "  3) 查看状态"
+        echo "  3) 查看状态（WARP / Xray / WS 心跳 / 守护）"
         echo "  4) 端到端自检"
-        echo "  5) 仅重新应用 Xray 分流补丁"
-        echo "  6) 仅撤销 Xray 分流补丁"
-        echo "  7) 给 WS 入站加心跳（CF 橙云长连接适配，默认 30s）"
-        echo "  8) 把 WARP 选项接入 233boy 管理菜单"
-        echo "  9) 撤销 233boy 菜单接入"
-        echo " 10) 切换 WARP 解析策略（默认 ipv4）"
-        echo " 11) 卸载（撤销 Xray 补丁 + 卸载 WARP）"
+        echo "  5) 一键修复全部适配（repair，升级 233boy 或改配置后丢失适配时用）"
+        echo "  6) 仅重新应用 Xray 分流补丁"
+        echo "  7) 仅撤销 Xray 分流补丁"
+        echo "  8) 给 WS 入站加心跳（CF 橙云长连接适配，默认 30s）"
+        echo "  9) 把 WARP 选项接入 233boy 管理菜单"
+        echo " 10) 撤销 233boy 菜单接入"
+        echo " 11) 切换 WARP 解析策略（默认 ipv4）"
+        echo " 12) 开启自动守护（233boy 升级/改配置后自动 repair）"
+        echo " 13) 关闭自动守护 / 查看守护状态"
+        echo " 14) 升级 233boy/Xray 管理脚本（保留服务端配置与核心，完成后自动 repair）"
+        echo " 15) 透传 233boy xray 命令（如 status / update core / update dat / log）"
+        echo " 16) 重启服务（xray / warp / 全部）"
+        echo " 17) 卸载（关闭守护 + 撤销 Xray 补丁 + 卸载 WARP）"
         echo "  0) 退出"
         read -rp " 请选择: " pick || return 0
         case "$pick" in
@@ -966,13 +1526,19 @@ cmd_menu() {
             2) warp_install_core ;;
             3) cmd_status ;;
             4) cmd_verify ;;
-            5) cmd_xray_patch ;;
-            6) cmd_xray_unpatch ;;
-            7) read -rp " 心跳秒数 [默认 30]: " s || true; cmd_ws_heartbeat "${s:-30}" ;;
-            8) cmd_integrate ;;
-            9) cmd_unintegrate ;;
-            10) read -rp " 策略 [ipv4/ipv6/auto，默认 ipv4]: " s || true; cmd_strategy "${s:-ipv4}" ;;
-            11) cmd_uninstall_full ;;
+            5) cmd_repair ;;
+            6) cmd_xray_patch ;;
+            7) cmd_xray_unpatch ;;
+            8) read -rp " 心跳秒数 [默认 ${WARP_WS_HEARTBEAT}]: " s || true; cmd_ws_heartbeat "${s:-$WARP_WS_HEARTBEAT}" ;;
+            9) cmd_integrate ;;
+            10) cmd_unintegrate ;;
+            11) read -rp " 策略 [ipv4/ipv6/auto，默认 ipv4]: " s || true; cmd_strategy "${s:-ipv4}" ;;
+            12) cmd_guard enable ;;
+            13) cmd_guard status ;;
+            14) cmd_upgrade_sh ;;
+            15) read -rp " 输入 233boy xray 命令（如 status、update core、update dat）: " s || true; if [ -n "$s" ]; then cmd_xray_passthrough $s; fi ;;
+            16) read -rp " 重启 [all/xray/warp，默认 all]: " s || true; cmd_restart "${s:-all}" ;;
+            17) cmd_uninstall_full ;;
             0 | "") return 0 ;;
             *) warn "无效选项: $pick" ;;
         esac
@@ -990,6 +1556,7 @@ main() {
                 case "$1" in
                     --no-xray) DO_XRAY_PATCH=0 ;;
                     --no-restart) DO_RESTART=0 ;;
+                    --no-guard) DO_GUARD=0 ;;
                     *) die "未知选项: $1" ;;
                 esac
                 shift
@@ -997,6 +1564,12 @@ main() {
             cmd_install_full
             ;;
         warp-install) warp_install_core ;;
+        repair) cmd_repair "$@" ;;
+        guard) cmd_guard "${1:-status}" ;;
+        upgrade-sh | upgrade-233boy | upgrade233) cmd_upgrade_sh "$@" ;;
+        update | up) cmd_update "$@" ;;
+        restart) cmd_restart "${1:-all}" ;;
+        x | xray | 233) cmd_xray_passthrough "$@" ;;
         patch)
             while [ $# -gt 0 ]; do
                 case "$1" in --no-restart) DO_RESTART=0 ;; *) die "未知选项: $1" ;; esac
@@ -1011,7 +1584,7 @@ main() {
             done
             cmd_xray_unpatch
             ;;
-        ws-heartbeat) cmd_ws_heartbeat "${1:-30}" ;;
+        ws-heartbeat) cmd_ws_heartbeat "${1:-$WARP_WS_HEARTBEAT}" ;;
         strategy) cmd_strategy "${1:-}" ;;
         integrate) cmd_integrate ;;
         unintegrate) cmd_unintegrate ;;

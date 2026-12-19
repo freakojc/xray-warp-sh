@@ -41,13 +41,16 @@ bash -n "$TARGET" || { echo "脚本语法校验失败" >&2; exit 1; }
 echo
 cat <<'EOF'
 下一步（按顺序）:
-  xray-warp install      # 一键：安装 WARP(SOCKS5 127.0.0.1:40000) + 打 Xray 分流补丁 + 重启
-  xray-warp integrate    # 把「WARP 解锁分流」接入 233boy 主菜单（第 11 项），并支持 xray warp 命令
+  xray-warp install      # 一键：WARP + Xray 分流 + WS 心跳 + 233boy 菜单接入 + 自动守护
   xray-warp verify       # 端到端自检（出口应为唯一 IPv4、xray -test 应通过）
 
-命令速查:
+日常用法:
+  xray-warp repair       # xray up / xray fix / xray change 之后补回适配（已开守护通常自动完成）
+  xray-warp guard <enable|disable|status>   # 自动守护开关
+  xray-warp upgrade-sh   # 只升级 233boy 管理脚本（不动服务端配置/核心/证书）
+  xray-warp update [core|sh|dat] | x <233boy 参数> | restart
   xray-warp patch | unpatch | ws-heartbeat [秒] | strategy <ipv4|ipv6|auto>
-  xray-warp status | uninstall
+  xray-warp status | verify | uninstall
 
 适配前提: 已用 233boy/Xray 安装脚本（多配置布局: /etc/xray/config.json、/etc/xray/conf、/etc/xray/bin）。
 EOF

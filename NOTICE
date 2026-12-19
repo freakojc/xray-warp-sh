@@ -31,8 +31,9 @@ xray-warp-sh 是一个把 Cloudflare WARP 解锁分流集成到 233boy/Xray 一�
 
 3) 其余代码
    * Xray 分流补丁（warp-out 出站 + Gemini/Google 路由规则 + 幂等清理 + 校验回滚）、
-     IPv4 解析策略修复、WS 心跳适配、端到端自检、CLI 与菜单集成、
-     本 README/NOTICE：本项目原创，按 GPL-3.0 分发。
+     `repair` 一键修复与 `guard` 自动守护（systemd path/service 单元生成）、
+     `upgrade-sh` 就地升级 233boy 管理脚本、IPv4 解析策略修复、WS 心跳适配、
+     端到端自检、CLI 与菜单集成、本 README/NOTICE：本项目原创，按 GPL-3.0 分发。
 
 逐文件许可对照表
 ----------------
