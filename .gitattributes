@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.sh text eol=lf
+LICENSE text eol=lf
+LICENSE.MIT text eol=lf
+NOTICE text eol=lf
+*.md text eol=lf
+SHA256SUMS text eol=lf
+VERSION text eol=lf
